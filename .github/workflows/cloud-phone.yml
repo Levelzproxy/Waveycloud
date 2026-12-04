@@ -352,11 +352,66 @@ jobs:
           chmod +x cloudflared
           # http2 = plain TCP 443. School/guest wifi often blocks the UDP that
           # cloudflared's default QUIC transport needs, which shows up as stutter.
-          nohup ./cloudflared tunnel --protocol http2 --url http://localhost:8000 --no-autoupdate > /tmp/tunnel.log 2>&1 &
-          nohup ./cloudflared tunnel --protocol http2 --url http://localhost:8001 --no-autoupdate > /tmp/tunnel2.log 2>&1 &
-          sleep 30
-          URL=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -n 1)
-          KURL=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel2.log | head -n 1)
+          #
+          # Cloudflare's account-less "quick tunnel" is RATE LIMITED. A runner
+          # asking twice in a row gets `429 [10000] Tunnelstore request failed`
+          # and no hostname at all, which is why a run that worked for days can
+          # suddenly hand back an empty URL. So: retry the quick tunnel, then
+          # fall back to SSH reverse tunnels that need no account either.
+          # Every option here carries WebSockets, which the stream needs.
+          TUNNEL_RE='https://[A-Za-z0-9._-]+\.(trycloudflare\.com|lhr\.life|pinggy\.link)'
+          quick_tunnel() {   # $1 = local port, $2 = log file -> prints the URL
+            : > "$2"
+            for attempt in 1 2 3; do
+              ./cloudflared tunnel --protocol http2 --url "http://localhost:$1" \
+                --no-autoupdate > "$2" 2>&1 &
+              CF_PID=$!
+              for _ in 1 2 3 4 5 6 7 8; do
+                sleep 5
+                if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
+                  return 0
+                fi
+                grep -qE '429|Tunnelstore request failed' "$2" && break
+              done
+              kill "$CF_PID" 2>/dev/null || true
+              echo "cloudflared attempt $attempt gave no URL for port $1" >&2
+              sleep 15
+            done
+            # Fallback 1: localhost.run -- free SSH tunnel, no account, no card.
+            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+              -R 80:localhost:"$1" nokey@localhost.run > "$2" 2>&1 &
+            SSHPID=$!
+            for _ in 1 2 3 4 5 6 7 8 9; do
+              sleep 5
+              if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
+                return 0
+              fi
+            done
+            kill "$SSHPID" 2>/dev/null || true
+            echo "localhost.run gave no URL for port $1" >&2
+            # Fallback 2: pinggy.io -- free SSH tunnel over port 443.
+            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+              -p 443 -R0:localhost:"$1" a.pinggy.io > "$2" 2>&1 &
+            SSHPID=$!
+            for _ in 1 2 3 4 5 6 7 8 9; do
+              sleep 5
+              if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
+                return 0
+              fi
+            done
+            kill "$SSHPID" 2>/dev/null || true
+            echo "pinggy gave no URL for port $1" >&2
+            return 0   # empty output = no URL (set -e would abort otherwise)
+          }
+          URL=$(quick_tunnel 8000 /tmp/tunnel.log)
+          KURL=$(quick_tunnel 8001 /tmp/tunnel2.log)
+          if [ -z "$URL" ]; then
+            echo "TUNNEL FAILED: no public URL from cloudflared, localhost.run or pinggy"
+            tail -n 20 /tmp/tunnel.log || true
+            exit 1
+          fi
 
           # Bake this run's key-tunnel address into the page, so the browser
           # knows where to send WASD. Loads with the page; nothing to click.
