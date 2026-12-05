@@ -44,7 +44,7 @@ on:
       fps:
         description: "Panel + Roblox frame cap: 60 (default), 120 (tries to go past 60), 90, 30"
         required: false
-        default: "60"
+        default: "120"
       jump_position:
         description: "Only if space does not jump: jump button spot as x,y fractions of the screen (empty = automatic)"
         required: false
