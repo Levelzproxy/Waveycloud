@@ -38,13 +38,13 @@ on:
         required: false
         default: "15"
       resolution:
-        description: "Screen: 640x360 (default, fastest at 60fps), 854x480 (sharper, heavier), 1280x720 (sharpest, slow), 480x270 (max fps)"
+        description: "Screen: 854x480 (default, sharp), 1280x720 (sharpest, slowest), 640x360 (softer, lighter), 480x270 (max fps)"
         required: false
-        default: "640x360"
+        default: "854x480"
       fps:
         description: "Panel + Roblox frame cap: 60 (default), 120 (tries to go past 60), 90, 30"
         required: false
-        default: "120"
+        default: "60"
       jump_position:
         description: "Only if space does not jump: jump button spot as x,y fractions of the screen (empty = automatic)"
         required: false
@@ -167,10 +167,10 @@ jobs:
           # Pixels are the cheapest performance lever there is on a software
           # renderer: cost is close to linear in shaded area.
           RES="${{ github.event.inputs.resolution }}"
-          RES="${RES:-640x360}"
+          RES="${RES:-854x480}"
           W="${RES%x*}"; H="${RES#*x}"
           case "$W$H" in
-            ''|*[!0-9]*) W=640; H=360; RES=640x360 ;;
+            ''|*[!0-9]*) W=854; H=480; RES=854x480 ;;
           esac
           echo "screen: ${W}x${H}"
           echo "DEV_W=$W" >> "$GITHUB_ENV"
@@ -191,19 +191,16 @@ jobs:
           echo "panel: ${FPS} Hz"
           echo "FPS=$FPS" >> "$GITHUB_ENV"
 
-          # Encoder bitrate in bits/s, ~11 bits per pixel per second: it does
-          # not grow with the frame rate, so going 30 -> 60fps buys twice the
-          # frames for the same bandwidth.
-          #
-          # Deliberately sized to what a school network + quick tunnel will
-          # actually carry, not to what looks best. A stream at 1080p-if-it-were-
-          # 480p bitrates is the classic cause of "feels laggy": the frames
-          # arrive faster than the link drains them, ws-scrcpy has no congestion
-          # control, and the WebSocket backlog grows until every input is a
-          # second behind. Bytes you do not send can never queue.
-          VIDEO_BITRATE=$(( W * H * 11 ))
-          if [ "$VIDEO_BITRATE" -lt 2000000 ]; then VIDEO_BITRATE=2000000; fi
-          if [ "$VIDEO_BITRATE" -gt 6000000 ]; then VIDEO_BITRATE=6000000; fi
+          # Encoder bitrate in bits/s, ~14 bits per pixel per second. Two things
+          # pull opposite ways here: too few bits and the picture is blocky
+          # mush (which reads as "pixelated"), too many and the frames arrive
+          # faster than a school link drains them, the WebSocket backlog grows,
+          # and every input lands a second late. 14 lands around 5.7 Mbps at
+          # 854x480/60 -- sharp enough to read, and small enough that the queue
+          # stays empty.
+          VIDEO_BITRATE=$(( W * H * 14 ))
+          if [ "$VIDEO_BITRATE" -lt 3000000 ]; then VIDEO_BITRATE=3000000; fi
+          if [ "$VIDEO_BITRATE" -gt 8000000 ]; then VIDEO_BITRATE=8000000; fi
           echo "bitrate: $(( VIDEO_BITRATE / 1000000 )) Mbps"
           echo "VIDEO_BITRATE=$VIDEO_BITRATE" >> "$GITHUB_ENV"
 
@@ -301,13 +298,13 @@ jobs:
             # Without a GPU the renderer is the whole bottleneck. These are all
             # on Roblox's own local-config allowlist (the mechanism they added
             # in 2025), so the client honours them:
-            #   quality level 1, no MSAA, cheapest textures, no grass, tight LOD.
+            #   quality level 1, no MSAA, medium textures, no grass, tight LOD.
             # DFlagDebugPauseVoxelizer turns off voxel lighting, which is a
             # per-pixel cost in the fragment shader -- the most expensive thing
             # left on a CPU renderer. It is on the 2026 allowlist, so the client
             # actually applies it. Lights stop bleeding onto walls; frames get
             # cheaper.
-            FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"1","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","DFIntCSGLevelOfDetailSwitchingDistance":"100","DFIntCSGLevelOfDetailSwitchingDistanceL12":"100","DFIntCSGLevelOfDetailSwitchingDistanceL23":"200","DFIntCSGLevelOfDetailSwitchingDistanceL34":"300"}'
+            FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"2","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","DFIntCSGLevelOfDetailSwitchingDistance":"100","DFIntCSGLevelOfDetailSwitchingDistanceL12":"100","DFIntCSGLevelOfDetailSwitchingDistanceL23":"200","DFIntCSGLevelOfDetailSwitchingDistanceL34":"300"}'
             printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
             adb -s localhost:5555 root >/dev/null 2>&1 || true
             sleep 4
@@ -409,8 +406,9 @@ jobs:
           # starves it; and even the good defaults stop at 30fps, which is a cap
           # on a phone that can now feed more.
           # Both players get: native device pixels (2048 bound = never
-          # downsample), the panel's frame rate, a 1s keyframe so a dropped frame
-          # recovers in a second instead of smearing, and a bitrate scaled to the
+          # downsample), the panel's frame rate, a 2s keyframe (keyframes are
+          # many times the size of a normal frame, so 2s instead of 1s is a
+          # steady bitrate and fewer stalls), and a bitrate scaled to the
           # resolution from the step above.
           # The frame rate and bitrate are exported by the start step. If either
           # is missing (an earlier hiccup), the patch below would write
@@ -419,7 +417,7 @@ jobs:
           export FPS="${FPS:-60}"
           export VIDEO_BITRATE="${VIDEO_BITRATE:-2000000}"
           for f in MsePlayer WebCodecsPlayer; do
-            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 1, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
+            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 2, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
               "client/src/app/player/$f.ts"
           done
           if grep -q "bitrate: $VIDEO_BITRATE" client/src/app/player/MsePlayer.ts \
@@ -443,15 +441,9 @@ jobs:
             && echo "LATENCY: decode queue trimmed from 100ms to ~33ms" \
             || echo "LATENCY PATCH MISSED - the page still buffers 100ms of video"
 
-          # Show the real decoded fps / dropped fps in the corner. Without a
-          # number on screen there is no way to tell a 20fps game from a 60fps
-          # one through a tunnel; this is how a slow run gets diagnosed instead
-          # of guessed at.
-          perl -0pi -e 's/public static readonly DEFAULT_SHOW_QUALITY_STATS = false;/public static readonly DEFAULT_SHOW_QUALITY_STATS = true;/' \
-            client/src/app/player/BasePlayer.ts
-          grep -q 'DEFAULT_SHOW_QUALITY_STATS = true' client/src/app/player/BasePlayer.ts \
-            && echo "FPS READOUT: on (top-left of the stream)" \
-            || echo "FPS READOUT: patch missed - no on-screen counter"
+          # The player can paint decoded/dropped fps over the video as an
+          # orange text strip. It stays OFF: it covers part of someone else's
+          # game. Do not re-enable DEFAULT_SHOW_QUALITY_STATS here.
           # ws-scrcpy ships no prebuilt web client, so compile it here. `npm run
           # dist` is the real script (there is no `build`); the page lands in
           # client/dist/public/index.html.
@@ -591,11 +583,17 @@ jobs:
           case "$CALLBACK" in https://*) ;; *) CALLBACK="" ;; esac
           if [ -n "$URL" ]; then
             HOST="${URL#https://}"
+            # fitToScreen is deliberately NOT set: it makes the client ask the
+            # phone to re-encode whenever the browser window changes size, which
+            # is a visible stall, and on a narrow window it even re-encodes
+            # below the device resolution (softer picture). The page still
+            # scales the canvas to fit; the phone just keeps sending native
+            # 854x480.
             # The video settings ride in the link as well as in the source
             # patch: ws-scrcpy parses maxFps/bitrate/iFrameInterval out of the
             # URL, so the numbers hold even if a future ws-scrcpy changes the
             # player defaults the patch rewrites.
-            STREAM="https://${HOST}/#!action=stream&udid=emulator-5554&player=webcodecs&maxFps=${FPS}&bitrate=${VIDEO_BITRATE}&iFrameInterval=1&ws=wss%3A%2F%2F${HOST}%2F%3Faction%3Dproxy-adb%26remote%3Dtcp%253A8886%26udid%3Demulator-5554&fitToScreen=true"
+            STREAM="https://${HOST}/#!action=stream&udid=emulator-5554&player=webcodecs&maxFps=${FPS}&bitrate=${VIDEO_BITRATE}&iFrameInterval=2&ws=wss%3A%2F%2F${HOST}%2F%3Faction%3Dproxy-adb%26remote%3Dtcp%253A8886%26udid%3Demulator-5554"
             echo "DIRECT STREAM: $STREAM"
             if [ -n "$SESSION" ] && [ -n "$CALLBACK" ]; then
               BODY=$(printf '{"id":"%s","url":"%s"}' "$SESSION" "$STREAM")
