@@ -18,3 +18,11 @@ services:
         value: main
       - key: MAX_SESSIONS
         value: "8"
+      # Per-phone tuning. Both are optional: leave them out and the workflow's
+      # own defaults apply (640x360, 60Hz, Roblox's stock frame cap).
+      # PHONE_FPS=120 asks for a 120Hz panel and lifts Roblox's 60fps cap.
+      # PHONE_RESOLUTION=480x270 is the frame-rate lever (fewer shaded pixels).
+      - key: PHONE_FPS
+        sync: false
+      - key: PHONE_RESOLUTION
+        sync: false
