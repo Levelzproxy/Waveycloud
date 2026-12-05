@@ -38,9 +38,13 @@ on:
         required: false
         default: "15"
       resolution:
-        description: "Screen: 854x480 (default, sharp), 1280x720 (sharpest, slowest), 640x360 (faster), 480x270 (fastest)"
+        description: "Screen: 640x360 (default, fastest at 60fps), 854x480 (sharper, heavier), 1280x720 (sharpest, slow), 480x270 (max fps)"
         required: false
-        default: "854x480"
+        default: "640x360"
+      fps:
+        description: "Panel + Roblox frame cap: 60 (default), 120 (tries to go past 60), 90, 30"
+        required: false
+        default: "120"
       jump_position:
         description: "Only if space does not jump: jump button spot as x,y fractions of the screen (empty = automatic)"
         required: false
@@ -163,22 +167,43 @@ jobs:
           # Pixels are the cheapest performance lever there is on a software
           # renderer: cost is close to linear in shaded area.
           RES="${{ github.event.inputs.resolution }}"
-          RES="${RES:-854x480}"
+          RES="${RES:-640x360}"
           W="${RES%x*}"; H="${RES#*x}"
           case "$W$H" in
-            ''|*[!0-9]*) W=854; H=480; RES=854x480 ;;
+            ''|*[!0-9]*) W=640; H=360; RES=640x360 ;;
           esac
           echo "screen: ${W}x${H}"
           echo "DEV_W=$W" >> "$GITHUB_ENV"
           echo "DEV_H=$H" >> "$GITHUB_ENV"
 
-          # Encoder bitrate in bits/s: ~0.5 bit per pixel per frame at 30fps.
-          # This is the knob that decides crisp vs smeary: too low and the
-          # encoder throws away detail the browser then stretches, which reads
-          # as "pixelated and blurry" even when the resolution is fine.
-          VIDEO_BITRATE=$(( W * H * 15 ))
-          if [ "$VIDEO_BITRATE" -lt 2500000 ]; then VIDEO_BITRATE=2500000; fi
-          if [ "$VIDEO_BITRATE" -gt 12000000 ]; then VIDEO_BITRATE=12000000; fi
+          # The panel rate is a hard ceiling on the whole stream: SurfaceFlinger
+          # hands out frames at the display's refresh rate, so a 30Hz panel means
+          # 30fps no matter what the encoder is asked for. redroid defaults to
+          # 30Hz in software mode (and 15Hz with no GPU at all), which is why
+          # every run sat on exactly 30. 1..120 is accepted; the runner is 4
+          # vCPU, so 60 is the honest ceiling and the default.
+          FPS="${{ github.event.inputs.fps }}"
+          FPS="${FPS:-60}"
+          case "$FPS" in
+            ''|*[!0-9]*) FPS=60 ;;
+          esac
+          if [ "$FPS" -lt 1 ] || [ "$FPS" -gt 120 ]; then FPS=60; fi
+          echo "panel: ${FPS} Hz"
+          echo "FPS=$FPS" >> "$GITHUB_ENV"
+
+          # Encoder bitrate in bits/s, ~11 bits per pixel per second: it does
+          # not grow with the frame rate, so going 30 -> 60fps buys twice the
+          # frames for the same bandwidth.
+          #
+          # Deliberately sized to what a school network + quick tunnel will
+          # actually carry, not to what looks best. A stream at 1080p-if-it-were-
+          # 480p bitrates is the classic cause of "feels laggy": the frames
+          # arrive faster than the link drains them, ws-scrcpy has no congestion
+          # control, and the WebSocket backlog grows until every input is a
+          # second behind. Bytes you do not send can never queue.
+          VIDEO_BITRATE=$(( W * H * 11 ))
+          if [ "$VIDEO_BITRATE" -lt 2000000 ]; then VIDEO_BITRATE=2000000; fi
+          if [ "$VIDEO_BITRATE" -gt 6000000 ]; then VIDEO_BITRATE=6000000; fi
           echo "bitrate: $(( VIDEO_BITRATE / 1000000 )) Mbps"
           echo "VIDEO_BITRATE=$VIDEO_BITRATE" >> "$GITHUB_ENV"
 
@@ -201,8 +226,9 @@ jobs:
           # Landscape panel, because Roblox forces landscape anyway: a portrait
           # screen gets rotated the moment the app starts, and touch coordinates
           # measured in portrait then land off-screen (that broke WASD).
-          # 854x480 is the default because the browser then only mildly
-          # stretches the picture; 640x360 renders faster but looks softer.
+          # 640x360 is the default: on a software renderer the frame cost is
+          # close to linear in pixels, and 854x480 or 720p only buys sharpness
+          # the encoder then has to throw away anyway.
           # All four cores go to the container: the H.264 encoder and
           # tunnel share them, but starving the renderer costs more than it saves.
           docker run -d --privileged --name redroid \
@@ -213,7 +239,7 @@ jobs:
             androidboot.redroid_width=$W \
             androidboot.redroid_height=$H \
             androidboot.redroid_dpi=160 \
-            androidboot.redroid_fps=30 \
+            androidboot.redroid_fps=$FPS \
             androidboot.redroid_gpu_mode=guest \
             androidboot.redroid_vm_heap=512m \
             androidboot.use_memfd=1
@@ -234,9 +260,14 @@ jobs:
             adb -s localhost:5555 shell settings put global "$k" 0 || true
           done
           adb -s localhost:5555 shell svc power stayon true || true
-          # Latch buffers without waiting for vsync: shaves a frame of latency and
-          # stops SurfaceFlinger from adding backpressure on a 30 Hz panel.
+          # Latch buffers without waiting for vsync: shaves a frame of latency
+          # and stops SurfaceFlinger from pacing the encoder to the panel.
           adb -s localhost:5555 shell setprop debug.sf.latch_unsignaled 1 || true
+          # Do not let SurfaceFlinger hold composition until the previous frame
+          # was consumed: on a software renderer that backpressure is what turns
+          # one slow frame into a visible stall.
+          adb -s localhost:5555 shell setprop debug.sf.disable_backpressure 1 || true
+          echo "panel: $(adb -s localhost:5555 shell getprop ro.boot.redroid_fps | tr -d '\r') Hz (asked for ${FPS})"
           # Android 12+ blurs every dialog/recent-app surface in software. On a
           # CPU renderer that is pure cost, so kill blurs and transparency.
           adb -s localhost:5555 shell settings put global disable_window_blurs 1 || true
@@ -258,7 +289,7 @@ jobs:
               unzip -o -q "$APK_FILE" -d split
               find split -name '*.apk'
               # redroid here is x86_64: drop ARM splits or the install refuses
-              FILES=$(find split -name '*.apk' | grep -vE 'armeabi|arm64' | tr '\n' ' ')
+              FILES=$(find split -name '*.apk' | grep -vE 'armeabi|arm64' | tr '\n' ' ' || true)
               adb -s localhost:5555 install-multiple -r -g $FILES || \
                 adb -s localhost:5555 install-multiple -r -g $(find split -name '*.apk')
             fi
@@ -271,7 +302,12 @@ jobs:
             # on Roblox's own local-config allowlist (the mechanism they added
             # in 2025), so the client honours them:
             #   quality level 1, no MSAA, cheapest textures, no grass, tight LOD.
-            FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"1","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFIntCSGLevelOfDetailSwitchingDistance":"100","DFIntCSGLevelOfDetailSwitchingDistanceL12":"100","DFIntCSGLevelOfDetailSwitchingDistanceL23":"200","DFIntCSGLevelOfDetailSwitchingDistanceL34":"300"}'
+            # DFlagDebugPauseVoxelizer turns off voxel lighting, which is a
+            # per-pixel cost in the fragment shader -- the most expensive thing
+            # left on a CPU renderer. It is on the 2026 allowlist, so the client
+            # actually applies it. Lights stop bleeding onto walls; frames get
+            # cheaper.
+            FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"1","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","DFIntCSGLevelOfDetailSwitchingDistance":"100","DFIntCSGLevelOfDetailSwitchingDistanceL12":"100","DFIntCSGLevelOfDetailSwitchingDistanceL23":"200","DFIntCSGLevelOfDetailSwitchingDistanceL34":"300"}'
             printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
             adb -s localhost:5555 root >/dev/null 2>&1 || true
             sleep 4
@@ -285,7 +321,71 @@ jobs:
               echo "ROBLOX QUALITY: app dir not writable (the /data/local/tmp copy still counts)"
             fi
 
-            adb -s localhost:5555 shell monkey -p com.roblox.client -c android.intent.category.LAUNCHER 1 || true
+            launch_roblox() {
+              adb -s localhost:5555 shell monkey -p com.roblox.client \
+                -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+            }
+
+            # --- lift Roblox's own frame cap -------------------------------
+            # Roblox stopped honouring the DFIntTaskSchedulerTargetFps fast flag
+            # in Sept 2025 (the allowlist), so nothing in ClientAppSettings.json
+            # can raise the frame rate any more. But the cap is ALSO a setting:
+            #   <int name="FramerateCap">60</int>
+            # in GlobalBasicSettings_13.xml, and that file is the documented way
+            # to uncap the Android client now (it is what Sober users edit to run
+            # the same APK at 144). So: launch once so the client writes its
+            # settings, close it properly, edit the cap, launch again. The path
+            # and the schema number move between releases, so find the file
+            # instead of guessing it.
+            launch_roblox
+            for _ in 1 2 3 4 5 6 7 8; do
+              sleep 4
+              RBPID=$(adb -s localhost:5555 shell pidof com.roblox.client 2>/dev/null | tr -d '\r' || true)
+              if [ -n "$RBPID" ]; then break; fi
+            done
+            sleep 8    # let it write its default settings
+            adb -s localhost:5555 shell am force-stop com.roblox.client || true
+            sleep 3
+
+            # Every adb call in this block is guarded. It runs before the tunnel,
+            # so one transient failure here (adbd still restarting after `adb
+            # root`, a device hiccup) must cost the visitor a frame cap at worst,
+            # never the phone itself.
+            GBS=$(adb -s localhost:5555 shell "find /data/data/com.roblox.client -name 'GlobalBasicSettings*.xml' 2>/dev/null | head -n1" 2>/dev/null | tr -d '\r' || true)
+            if [ -n "$GBS" ]; then
+              OWN=$(adb -s localhost:5555 shell "stat -c '%u:%g' '$GBS'" 2>/dev/null | tr -d '\r' || true)
+              if adb -s localhost:5555 pull "$GBS" /tmp/gbs.xml >/dev/null 2>&1 && grep -q 'FramerateCap' /tmp/gbs.xml; then
+                perl -pi -e 's#(<int name="FramerateCap">)[0-9]+(</int>)#${1}'"$FPS"'${2}#' /tmp/gbs.xml
+                if adb -s localhost:5555 push /tmp/gbs.xml "$GBS" >/dev/null 2>&1; then
+                  adb -s localhost:5555 shell "chown ${OWN:-1000:1000} '$GBS'; chmod 660 '$GBS'; restorecon '$GBS'" >/dev/null 2>&1 || true
+                  echo "FPS CAP: $(grep -o 'FramerateCap\">[0-9]*' /tmp/gbs.xml | tail -n1) written to $GBS (asked for ${FPS})"
+                else
+                  echo "FPS CAP: could not write $GBS - Roblox keeps its own cap (asked for ${FPS})"
+                fi
+              else
+                echo "FPS CAP: $GBS has no FramerateCap line - left alone"
+              fi
+            else
+              echo "FPS CAP: no GlobalBasicSettings xml found (device not ready, or Roblox has not run yet) - Roblox keeps its default cap"
+            fi
+            launch_roblox
+
+            # Frame-time jitter here is mostly scheduling: Roblox's SwiftShader
+            # render threads, the H.264 encoder and Android's own services all
+            # share 4 vCPUs. adbd is already root from the flags push, so lift
+            # every Roblox thread above the encoder's default priority. Doubles
+            # as a hint that the app is up.
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+              RBPID=$(adb -s localhost:5555 shell pidof com.roblox.client 2>/dev/null | tr -d '\r' || true)
+              if [ -n "$RBPID" ]; then break; fi
+              sleep 1
+            done
+            if [ -n "${RBPID:-}" ]; then
+              adb -s localhost:5555 shell "for t in /proc/$RBPID/task/*; do renice -n -8 -p \${t##*/} >/dev/null 2>&1; done" || true
+              echo "ROBLOX SCHEDULING: threads reniced (pid $RBPID)"
+            else
+              echo "ROBLOX SCHEDULING: process not found yet, leaving priorities alone"
+            fi
           else
             echo "ROBLOX_NOT_INSTALLED - the download or the install failed, see the lines above"
           fi
@@ -295,30 +395,70 @@ jobs:
             && echo "KEY INPUT: motionevent supported" \
             || echo "KEY INPUT: motionevent missing - WASD will not move"
 
-          git clone --depth 1 https://github.com/NetrisTV/ws-scrcpy.git client
-          # ws-scrcpy's defaults are bad in one specific way: the WebCodecs
-          # player -- the one the page auto-opens -- asks for 0.5 Mbps inside
-          # a 480x480 bound, so the encoder downsamples the device screen and
-          # then starves it. That is the pixelated, smeary picture. MSE's
-          # defaults are better (7 Mbps / 720px) but still 60fps, which a
-          # GPU-less box cannot feed.
+          # A single network hiccup here would abort before the tunnel, so retry
+          # instead of hoping: a failed clone is a visitor with no phone at all.
+          for attempt in 1 2 3; do
+            git clone --depth 1 https://github.com/NetrisTV/ws-scrcpy.git client && break
+            echo "ws-scrcpy clone attempt $attempt failed"
+            rm -rf client
+            sleep 10
+          done
+          # ws-scrcpy's defaults are bad in two ways: the WebCodecs player --
+          # the one the page auto-opens -- asks for 0.5 Mbps / 24fps inside a
+          # 480x480 bound, so the encoder downsamples the device screen and then
+          # starves it; and even the good defaults stop at 30fps, which is a cap
+          # on a phone that can now feed more.
           # Both players get: native device pixels (2048 bound = never
-          # downsample), 30fps, a 2s keyframe so movement recovers fast, and a
-          # bitrate scaled to the resolution from the step above.
+          # downsample), the panel's frame rate, a 1s keyframe so a dropped frame
+          # recovers in a second instead of smearing, and a bitrate scaled to the
+          # resolution from the step above.
+          # The frame rate and bitrate are exported by the start step. If either
+          # is missing (an earlier hiccup), the patch below would write
+          # "maxFps: ," into the player, the TypeScript build would fail and
+          # there would be no page to stream at all. Fall back instead.
+          export FPS="${FPS:-60}"
+          export VIDEO_BITRATE="${VIDEO_BITRATE:-2000000}"
           for f in MsePlayer WebCodecsPlayer; do
-            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: 30, iFrameInterval: 2, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
+            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 1, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
               "client/src/app/player/$f.ts"
           done
           if grep -q "bitrate: $VIDEO_BITRATE" client/src/app/player/MsePlayer.ts \
-            && grep -q "bitrate: $VIDEO_BITRATE" client/src/app/player/WebCodecsPlayer.ts; then
-            echo "STREAM TUNED: 30fps / $(( VIDEO_BITRATE / 1000000 ))Mbps / ${DEV_W}x${DEV_H} (MSE + WebCodecs)"
+            && grep -q "bitrate: $VIDEO_BITRATE" client/src/app/player/WebCodecsPlayer.ts \
+            && grep -q "maxFps: $FPS" client/src/app/player/WebCodecsPlayer.ts; then
+            echo "STREAM TUNED: ${FPS}fps / $(( VIDEO_BITRATE / 1000000 ))Mbps / ${DEV_W}x${DEV_H} (MSE + WebCodecs)"
           else
-            echo "STREAM TUNE MISSED - picture will be pixelated (ws-scrcpy defaults)"
+            echo "STREAM TUNE MISSED - picture will be pixelated and capped (ws-scrcpy defaults)"
           fi
+
+          # --- cut the player's own lag ------------------------------------
+          # The canvas players queue up to `maxFps / 10` decoded frames (the
+          # comment in the source literally says "for 100ms") and only start
+          # dropping beyond that. At 60fps that is six frames of video the
+          # browser already has but has not drawn yet: a flat ~100ms between
+          # your key press and the phone. Two frames is all the slack a
+          # 60Hz draw loop needs, so drop the rest immediately instead.
+          perl -0pi -e 's/const maxStored = this\.videoSettings\.maxFps \/ 10; \/\/ for 100ms/const maxStored = Math.max(1, Math.round(this.videoSettings.maxFps \/ 30));/' \
+            client/src/app/player/BaseCanvasBasedPlayer.ts
+          grep -q 'maxFps / 30' client/src/app/player/BaseCanvasBasedPlayer.ts \
+            && echo "LATENCY: decode queue trimmed from 100ms to ~33ms" \
+            || echo "LATENCY PATCH MISSED - the page still buffers 100ms of video"
+
+          # Show the real decoded fps / dropped fps in the corner. Without a
+          # number on screen there is no way to tell a 20fps game from a 60fps
+          # one through a tunnel; this is how a slow run gets diagnosed instead
+          # of guessed at.
+          perl -0pi -e 's/public static readonly DEFAULT_SHOW_QUALITY_STATS = false;/public static readonly DEFAULT_SHOW_QUALITY_STATS = true;/' \
+            client/src/app/player/BasePlayer.ts
+          grep -q 'DEFAULT_SHOW_QUALITY_STATS = true' client/src/app/player/BasePlayer.ts \
+            && echo "FPS READOUT: on (top-left of the stream)" \
+            || echo "FPS READOUT: patch missed - no on-screen counter"
           # ws-scrcpy ships no prebuilt web client, so compile it here. `npm run
           # dist` is the real script (there is no `build`); the page lands in
           # client/dist/public/index.html.
-          ( cd client && npm install --no-audit --no-fund && npm run dist ) > /tmp/ws-build.log 2>&1
+          # `|| true` so a failed build still reaches the branch below: under
+          # `set -e` this line would otherwise abort the step before it could say
+          # what went wrong.
+          ( cd client && npm install --no-audit --no-fund && npm run dist ) > /tmp/ws-build.log 2>&1 || true
           if [ -f client/dist/public/index.html ]; then
             echo "web client built"
             # The patch above is only real if it survived the bundle: check the
@@ -347,7 +487,7 @@ jobs:
             nohup node /tmp/keyd.js > /tmp/keyd.log 2>&1 &
           sleep 5
 
-          curl -fL -o cloudflared \
+          curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o cloudflared \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
           # http2 = plain TCP 443. School/guest wifi often blocks the UDP that
@@ -451,7 +591,11 @@ jobs:
           case "$CALLBACK" in https://*) ;; *) CALLBACK="" ;; esac
           if [ -n "$URL" ]; then
             HOST="${URL#https://}"
-            STREAM="https://${HOST}/#!action=stream&udid=emulator-5554&player=webcodecs&ws=wss%3A%2F%2F${HOST}%2F%3Faction%3Dproxy-adb%26remote%3Dtcp%253A8886%26udid%3Demulator-5554&fitToScreen=true"
+            # The video settings ride in the link as well as in the source
+            # patch: ws-scrcpy parses maxFps/bitrate/iFrameInterval out of the
+            # URL, so the numbers hold even if a future ws-scrcpy changes the
+            # player defaults the patch rewrites.
+            STREAM="https://${HOST}/#!action=stream&udid=emulator-5554&player=webcodecs&maxFps=${FPS}&bitrate=${VIDEO_BITRATE}&iFrameInterval=1&ws=wss%3A%2F%2F${HOST}%2F%3Faction%3Dproxy-adb%26remote%3Dtcp%253A8886%26udid%3Demulator-5554&fitToScreen=true"
             echo "DIRECT STREAM: $STREAM"
             if [ -n "$SESSION" ] && [ -n "$CALLBACK" ]; then
               BODY=$(printf '{"id":"%s","url":"%s"}' "$SESSION" "$STREAM")
