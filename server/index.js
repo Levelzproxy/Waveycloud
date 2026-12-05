@@ -109,7 +109,16 @@ async function createSession(req, res) {
       },
       body: JSON.stringify({
         ref: process.env.GITHUB_REF || 'main',
-        inputs: { session: id, callback: `${origin}/api/hook` },
+        inputs: {
+          session: id,
+          callback: `${origin}/api/hook`,
+          // Optional per-phone tuning, set in Render → Environment. Unset means
+          // the workflow's own defaults (640x360, 60Hz, Roblox's own cap).
+          // PHONE_FPS=120 asks the phone for 120Hz and lifts Roblox's 60 cap;
+          // PHONE_RESOLUTION=480x270 is the big frame-rate lever.
+          ...(process.env.PHONE_FPS ? { fps: String(process.env.PHONE_FPS) } : {}),
+          ...(process.env.PHONE_RESOLUTION ? { resolution: String(process.env.PHONE_RESOLUTION) } : {}),
+        },
       }),
     });
   } catch (error) {
@@ -120,9 +129,15 @@ async function createSession(req, res) {
 
   if (!dispatch.ok) {
     const detail = (await dispatch.text().catch(() => '')).slice(0, 300);
+    console.error('dispatch failed', dispatch.status, detail);
     sessions.delete(id);
     saveSessions();
-    return sendJson(res, 502, { error: 'dispatch_failed', status: dispatch.status, detail });
+    return sendJson(res, 502, {
+      error: 'dispatch_failed',
+      status: dispatch.status,
+      detail,
+      message: dispatchHint(dispatch.status),
+    });
   }
 
   console.log(`session ${id}: dispatched ${repo}/${workflow}`);
@@ -160,6 +175,19 @@ async function registerPhone(req, res) {
     console.log(`session ${id}: phone is live`);
   }
   return sendJson(res, 200, { ok: true });
+}
+
+function dispatchHint(status) {
+  if (status === 404) {
+    return 'GitHub cannot find cloud-phone.yml on that branch. Add .github/workflows/cloud-phone.yml to the repo.';
+  }
+  if (status === 401 || status === 403) {
+    return 'GitHub rejected the token: give it Actions: read and write on this repo.';
+  }
+  if (status === 422) {
+    return 'GitHub rejected the request: check GITHUB_REPO and GITHUB_REF (the branch name).';
+  }
+  return 'GitHub refused to start the workflow (HTTP ' + status + ').';
 }
 
 function publicSession(row, now) {
