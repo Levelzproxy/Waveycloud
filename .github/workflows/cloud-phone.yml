@@ -275,6 +275,19 @@ jobs:
           # CPU renderer that is pure cost, so kill blurs and transparency.
           adb -s localhost:5555 shell settings put global disable_window_blurs 1 || true
           adb -s localhost:5555 shell settings put secure reduce_transparency 1 || true
+          # The strip of buttons on the left of the phone screen is Android's
+          # own navigation bar (back triangle, home circle, recents square),
+          # not the stream page. It eats the edge where Roblox draws its menu
+          # and profile button. Immersive mode hides the bar and the status bar
+          # so the game gets the whole display; a swipe from the edge brings it
+          # back for a moment, and the page's own buttons still do back/home.
+          adb -s localhost:5555 shell settings put secure immersive_mode_confirmations confirmed || true
+          adb -s localhost:5555 shell settings put global policy_control 'immersive.full=*' || true
+          if adb -s localhost:5555 shell settings get global policy_control 2>/dev/null | tr -d '\r' | grep -q 'immersive.full'; then
+            echo "BARS: Android navigation bar hidden - Roblox gets the whole screen"
+          else
+            echo "BARS: navigation bar still shown (immersive did not stick)"
+          fi
           echo "android: $(adb -s localhost:5555 shell getprop ro.build.version.release | tr -d '\r') (sdk $(adb -s localhost:5555 shell getprop ro.build.version.sdk | tr -d '\r'))"
           echo "display: $(adb -s localhost:5555 shell wm size | tr -d '\r')"
           adb -s localhost:5555 shell dumpsys input 2>/dev/null | grep -m1 -i SurfaceOrientation || true
@@ -501,23 +514,6 @@ jobs:
             && echo "LATENCY: decode queue trimmed from 100ms to ~33ms" \
             || echo "LATENCY PATCH MISSED - the page still buffers 100ms of video"
 
-          # --- no button sidebar --------------------------------------------
-          # ws-scrcpy draws a fixed toolbar down the left edge of the stream:
-          # power, volume up/down, back, home, overview, screenshot, fullscreen,
-          # keyboard. On a phone that strip lands exactly on Roblox's own
-          # hamburger/profile button, so taps meant for the game hit the page.
-          # Delete it: the toolbox object is still built (its keyboard wiring
-          # stays as it was), it is simply never attached to the page.
-          CTRL=client/src/app/googDevice/client/StreamClientScrcpy.ts
-          # The holder is still assigned (an unused variable would fail the
-          # TypeScript build), it is only the appendChild that goes away, so the
-          # strip exists in memory and nowhere on screen.
-          perl -0pi -e 's/this\.controlButtons = googToolBox\.getHolderElement\(\);(\n[ \t]*)deviceView\.appendChild\(this\.controlButtons\);/${1}this.controlButtons = googToolBox.getHolderElement(); \/\/ Wavey Cloud: left toolbar not attached - it covered the game UI/' \
-            "$CTRL"
-          grep -q 'Wavey Cloud: left toolbar not attached' "$CTRL" \
-            && echo "CONTROLS: left toolbar removed from the stream page" \
-            || echo "CONTROLS PATCH MISSED - the toolbar may still show (the page CSS below still hides it)"
-
           # The player can paint decoded/dropped fps over the video as an
           # orange text strip. It stays OFF: it covers part of someone else's
           # game. Do not re-enable DEFAULT_SHOW_QUALITY_STATS here.
@@ -626,15 +622,6 @@ jobs:
           # knows where to send WASD. Loads with the page; nothing to click.
           PAGE=client/dist/public/index.html
           if [ -f "$PAGE" ]; then
-            # Belt and braces for the toolbar: even if the source patch above
-            # ever misses (ws-scrcpy renames the file), this rule is served with
-            # the page and the strip cannot take a tap. width:0 also removes the
-            # column it used to reserve, so the video uses the full window.
-            grep -q 'control-buttons-list' "$PAGE" \
-              || perl -0pi -e 's#</head>#<style>.control-buttons-list,.control-wrapper{display:none!important;width:0!important}</style></head>#' "$PAGE"
-            grep -q 'control-buttons-list' "$PAGE" \
-              && echo "CONTROLS: toolbar hidden in the page CSS" \
-              || echo "CONTROLS CSS MISSED - no </head> to inject into"
             { echo "window.__KEYURL='$KURL'; window.__DEVW=${DEV_W:-854}; window.__DEVH=${DEV_H:-480};"; cat /tmp/keys.body.js; } > client/dist/public/keys.js
             grep -q 'keys.js' "$PAGE" \
               || perl -0pi -e 's#</body>#<script src="keys.js"></script></body>#' "$PAGE"
