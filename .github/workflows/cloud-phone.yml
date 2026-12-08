@@ -34,17 +34,17 @@ on:
         required: false
         default: ""
       android:
-        description: "Android version: 15 (newest with a working display), 14, 13, 12, 11"
+        description: "Android version: 15 (default, newest with a working display), 14, 13, 12, 11. 11 boots lighter and leaves more CPU for the game, if you want to try it"
         required: false
         default: "15"
       resolution:
-        description: "Screen: 854x480 (default, sharp), 1280x720 (sharpest, slowest), 640x360 (softer, lighter), 480x270 (max fps)"
+        description: "Screen: 640x360 (default, best fps you can still read), 480x270 (chase 60fps), 854x480 (sharp, slower), 1280x720 (slideshow)"
         required: false
-        default: "854x480"
+        default: "640x360"
       fps:
-        description: "Panel + Roblox frame cap: 60 (default), 120 (tries to go past 60), 90, 30"
+        description: "Panel + Roblox frame cap: 60 (default), 90, 120. Honest note: 4 CPU cores with no GPU draw Roblox far below this, so asking for 120 changes the ceiling, not the frame rate - read RENDER FPS in the log to see what the game really runs at."
         required: false
-        default: "120"
+        default: "60"
       jump_position:
         description: "Only if space does not jump: jump button spot as x,y fractions of the screen (empty = automatic)"
         required: false
@@ -167,10 +167,10 @@ jobs:
           # Pixels are the cheapest performance lever there is on a software
           # renderer: cost is close to linear in shaded area.
           RES="${{ github.event.inputs.resolution }}"
-          RES="${RES:-854x480}"
+          RES="${RES:-640x360}"
           W="${RES%x*}"; H="${RES#*x}"
           case "$W$H" in
-            ''|*[!0-9]*) W=854; H=480; RES=854x480 ;;
+            ''|*[!0-9]*) W=640; H=360; RES=640x360 ;;
           esac
           echo "screen: ${W}x${H}"
           echo "DEV_W=$W" >> "$GITHUB_ENV"
@@ -224,8 +224,10 @@ jobs:
           # screen gets rotated the moment the app starts, and touch coordinates
           # measured in portrait then land off-screen (that broke WASD).
           # 640x360 is the default: on a software renderer the frame cost is
-          # close to linear in pixels, and 854x480 or 720p only buys sharpness
-          # the encoder then has to throw away anyway.
+          # close to linear in shaded pixels, so this is the largest screen that
+          # still has a chance of a playable frame rate. 854x480 costs 1.8x the
+          # pixels (1.8x the frame time), 480x270 costs 0.56x - that is the one
+          # to pick when the goal is 60fps instead of sharpness.
           # All four cores go to the container: the H.264 encoder and
           # tunnel share them, but starving the renderer costs more than it saves.
           docker run -d --privileged --name redroid \
@@ -264,6 +266,10 @@ jobs:
           # was consumed: on a software renderer that backpressure is what turns
           # one slow frame into a visible stall.
           adb -s localhost:5555 shell setprop debug.sf.disable_backpressure 1 || true
+          # Ask for the highest sustained clocks. Most CI VMs have no cpufreq at
+          # all, where this is a no-op; where it does exist it stops the
+          # renderer from downclocking mid-frame.
+          adb -s localhost:5555 shell cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1 || true
           echo "panel: $(adb -s localhost:5555 shell getprop ro.boot.redroid_fps | tr -d '\r') Hz (asked for ${FPS})"
           # Android 12+ blurs every dialog/recent-app surface in software. On a
           # CPU renderer that is pure cost, so kill blurs and transparency.
@@ -318,9 +324,27 @@ jobs:
               echo "ROBLOX QUALITY: app dir not writable (the /data/local/tmp copy still counts)"
             fi
 
+            # Start Roblox without knowing its launcher activity, whose class
+            # name changes between releases: `am start` with the package plus
+            # the LAUNCHER category resolves it from Android itself. monkey is
+            # kept as the fallback for images where that intent is refused.
             launch_roblox() {
+              if adb -s localhost:5555 shell am start \
+                  -a android.intent.action.MAIN \
+                  -c android.intent.category.LAUNCHER \
+                  -p com.roblox.client 2>&1 | grep -qi 'Starting:\|Activity:'; then
+                return 0
+              fi
               adb -s localhost:5555 shell monkey -p com.roblox.client \
                 -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+            }
+
+            # Which app is on screen right now. Used to prove Roblox is in
+            # front instead of assuming a launch worked.
+            front_app() {
+              adb -s localhost:5555 shell dumpsys activity activities 2>/dev/null \
+                | tr -d '\r' | grep -m1 -E 'mResumedActivity|topResumedActivity' \
+                | sed 's/^ *//' || true
             }
 
             # --- lift Roblox's own frame cap -------------------------------
@@ -383,6 +407,42 @@ jobs:
             else
               echo "ROBLOX SCHEDULING: process not found yet, leaving priorities alone"
             fi
+            # --- what frame rate does the phone actually draw? --------------
+            # Until now every fps number here was an intention: the panel and
+            # the encoder were told 120 and nobody knew what Roblox managed.
+            # SurfaceFlinger keeps the timestamp of every frame it received, so
+            # read them: the last 128 frames of Roblox's own surface, spaced out
+            # over their real timestamps, IS the frame rate the game is running
+            # at. If this says 22 then no encoder setting can help and only
+            # fewer pixels will; if it says 55 while the page still stutters,
+            # the tunnel is the problem instead. Log only - nothing is drawn on
+            # the screen.
+            (
+              sleep 120
+              LAYER=""
+              for _ in 1 2 3 4 5 6; do
+                LAYER=$(adb -s localhost:5555 shell "dumpsys SurfaceFlinger --list" 2>/dev/null | tr -d '\r' | grep -i roblox | grep -i surfaceview | head -n1 || true)
+                if [ -n "$LAYER" ]; then break; fi
+                sleep 10
+              done
+              if [ -z "$LAYER" ]; then
+                echo "RENDER FPS: no Roblox surface found - the game is not drawing yet"
+                exit 0
+              fi
+              adb -s localhost:5555 shell "dumpsys SurfaceFlinger --latency '$LAYER'" 2>/dev/null | tr -d '\r' | awk '
+                NR == 1 { next }                    # first line is the refresh period
+                $1 + 0 > 0 && $2 + 0 > 0 {          # "0 0 0" rows are empty slots
+                  if (n == 0) first = $2
+                  last = $2
+                  n++
+                }
+                END {
+                  if (n < 5) { print "RENDER FPS: not enough frames captured (game paused? menu?)"; exit }
+                  span = (last - first) / 1e9
+                  if (span <= 0) { print "RENDER FPS: timestamps unusable"; exit }
+                  printf("RENDER FPS: %.1f fps over %.1fs (%d frames) - Roblox itself, so the stream cannot beat this\n", (n - 1) / span, span, n)
+                }' || true
+            ) &
           else
             echo "ROBLOX_NOT_INSTALLED - the download or the install failed, see the lines above"
           fi
@@ -440,6 +500,23 @@ jobs:
           grep -q 'maxFps / 30' client/src/app/player/BaseCanvasBasedPlayer.ts \
             && echo "LATENCY: decode queue trimmed from 100ms to ~33ms" \
             || echo "LATENCY PATCH MISSED - the page still buffers 100ms of video"
+
+          # --- no button sidebar --------------------------------------------
+          # ws-scrcpy draws a fixed toolbar down the left edge of the stream:
+          # power, volume up/down, back, home, overview, screenshot, fullscreen,
+          # keyboard. On a phone that strip lands exactly on Roblox's own
+          # hamburger/profile button, so taps meant for the game hit the page.
+          # Delete it: the toolbox object is still built (its keyboard wiring
+          # stays as it was), it is simply never attached to the page.
+          CTRL=client/src/app/googDevice/client/StreamClientScrcpy.ts
+          # The holder is still assigned (an unused variable would fail the
+          # TypeScript build), it is only the appendChild that goes away, so the
+          # strip exists in memory and nowhere on screen.
+          perl -0pi -e 's/this\.controlButtons = googToolBox\.getHolderElement\(\);(\n[ \t]*)deviceView\.appendChild\(this\.controlButtons\);/${1}this.controlButtons = googToolBox.getHolderElement(); \/\/ Wavey Cloud: left toolbar not attached - it covered the game UI/' \
+            "$CTRL"
+          grep -q 'Wavey Cloud: left toolbar not attached' "$CTRL" \
+            && echo "CONTROLS: left toolbar removed from the stream page" \
+            || echo "CONTROLS PATCH MISSED - the toolbar may still show (the page CSS below still hides it)"
 
           # The player can paint decoded/dropped fps over the video as an
           # orange text strip. It stays OFF: it covers part of someone else's
@@ -549,6 +626,15 @@ jobs:
           # knows where to send WASD. Loads with the page; nothing to click.
           PAGE=client/dist/public/index.html
           if [ -f "$PAGE" ]; then
+            # Belt and braces for the toolbar: even if the source patch above
+            # ever misses (ws-scrcpy renames the file), this rule is served with
+            # the page and the strip cannot take a tap. width:0 also removes the
+            # column it used to reserve, so the video uses the full window.
+            grep -q 'control-buttons-list' "$PAGE" \
+              || perl -0pi -e 's#</head>#<style>.control-buttons-list,.control-wrapper{display:none!important;width:0!important}</style></head>#' "$PAGE"
+            grep -q 'control-buttons-list' "$PAGE" \
+              && echo "CONTROLS: toolbar hidden in the page CSS" \
+              || echo "CONTROLS CSS MISSED - no </head> to inject into"
             { echo "window.__KEYURL='$KURL'; window.__DEVW=${DEV_W:-854}; window.__DEVH=${DEV_H:-480};"; cat /tmp/keys.body.js; } > client/dist/public/keys.js
             grep -q 'keys.js' "$PAGE" \
               || perl -0pi -e 's#</body>#<script src="keys.js"></script></body>#' "$PAGE"
@@ -564,6 +650,59 @@ jobs:
             echo "KEY DEBUG (only if keys do nothing): $KURL/state"
           else
             echo "WASD bridge OFF - no key tunnel"
+          fi
+
+          # --- what the visitor sees on their first frame ------------------
+          # The visitor lands straight in the stream, so Roblox has to already
+          # be the app on screen: nobody should have to aim a mouse at a
+          # launcher icon. The launch near the top of this step exists to write
+          # Roblox's settings file; the build and the tunnels then take several
+          # minutes, which is long enough for the client to be killed or to
+          # drop back to the launcher. So launch it again here, moments before
+          # the stream link is handed over, and check the foreground app instead
+          # of trusting that the launch worked. Only inside an install where
+          # Roblox exists - otherwise the log says so and nothing else happens.
+          if adb -s localhost:5555 shell pm list packages 2>/dev/null \
+              | grep -qi 'package:com.roblox.client'; then
+            for try in 1 2 3; do
+              launch_roblox
+              sleep 6
+              FRONT=$(front_app)
+              case "$FRONT" in
+                *com.roblox.client*)
+                  echo "AUTO OPEN: Roblox is in front - the visitor lands in the game"
+                  break ;;
+              esac
+              echo "AUTO OPEN: Roblox not in front yet (try $try) $FRONT"
+              sleep 5
+            done
+            if [ "${FRONT:-}" ] && ! echo "$FRONT" | grep -q com.roblox.client; then
+              echo "AUTO OPEN: gave up after 3 launches - if the phone shows the home screen, the client is crashing on this runner"
+            fi
+            # --- and keep it there through the first minutes --------------
+            # A software-rendered client can crash, or a re-render can finish and
+            # leave the launcher showing after the link was already handed out.
+            # For ten minutes after handover, put Roblox back in front - but
+            # only when the launcher/setup wizard is what is showing, so this
+            # can never interrupt anything done inside Roblox or another app.
+            (
+              set +x
+              REOPENED=0
+              for _ in $(seq 1 20); do
+                sleep 30
+                if [ "$REOPENED" -ge 3 ]; then break; fi
+                FRONT=$(front_app)
+                case "$FRONT" in
+                  *com.roblox.client*) : ;;
+                  *launcher*|*Launcher*|*setupwizard*|*prov*)
+                    REOPENED=$((REOPENED + 1))
+                    echo "AUTO OPEN: phone fell back to the launcher - reopening Roblox ($REOPENED/3)"
+                    launch_roblox ;;
+                esac
+              done
+            ) &
+          else
+            echo "AUTO OPEN: Roblox is not installed, so there is nothing to open"
           fi
 
           echo "=============================================="
