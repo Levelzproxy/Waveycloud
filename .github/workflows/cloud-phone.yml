@@ -44,7 +44,7 @@ on:
       fps:
         description: "Panel + Roblox frame cap: 60 (default), 90, 120. Honest note: 4 CPU cores with no GPU draw Roblox far below this, so asking for 120 changes the ceiling, not the frame rate - read RENDER FPS in the log to see what the game really runs at."
         required: false
-        default: "60"
+        default: "120"
       jump_position:
         description: "Only if space does not jump: jump button spot as x,y fractions of the screen (empty = automatic)"
         required: false
