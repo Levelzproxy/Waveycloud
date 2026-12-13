@@ -17,7 +17,7 @@ const WSSCRCPY_PORT = 8002;
 
 function isBridgePath(pathname) {
   return pathname === '/k' || pathname === '/typing' || pathname === '/apps' ||
-    pathname === '/launch' || pathname === '/state';
+    pathname === '/launch' || pathname === '/state' || pathname === '/health';
 }
 
 function proxyHttp(req, res, port) {
@@ -50,6 +50,10 @@ function proxyUpgrade(req, socket, head, port) {
 const server = http.createServer((req, res) => {
   let pathname = '/';
   try { pathname = new URL(req.url, 'http://localhost').pathname; } catch {}
+  if (pathname === '/health') {
+    res.setHeader('content-type', 'application/json; charset=utf-8');
+    return res.end(JSON.stringify({ ok: true, proxy: true }));
+  }
   proxyHttp(req, res, isBridgePath(pathname) ? KEYD_PORT : WSSCRCPY_PORT);
 });
 server.on('upgrade', (req, socket, head) => proxyUpgrade(req, socket, head, WSSCRCPY_PORT));
