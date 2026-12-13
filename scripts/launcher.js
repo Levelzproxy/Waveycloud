@@ -85,7 +85,7 @@
       var state = installed ? installed[pkg] : undefined;
       if (state === false) {
         tile.disabled = true;
-        note(tile, 'Not available on this phone');
+        note(tile, 'Coming soon 👀');
       } else if (state === true) {
         tile.disabled = false;
         note(tile, '');
@@ -247,7 +247,7 @@
       grid.appendChild(tile);
     });
     box.appendChild(grid);
-    box.appendChild(make('div', 'wx-foot', 'WASD to move, space to jump. Typing in a chat box is safe - the controls pause while you type.'));
+    box.appendChild(make('div', 'wx-foot', 'Dm me on discord if you have any game suggestions'));
 
     var x = make('button', 'wx-x', 'Back to phone');
     x.type = 'button';
