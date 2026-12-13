@@ -103,11 +103,13 @@
     try { return window.location.origin || ''; } catch (e) { return ''; }
   }
   function bridgeBases() {
-    var out = [];
-    if (base) out.push(base);
+    // Relative (same origin) first: it never depends on a stringified host and
+    // works whenever the page and the bridge share an origin, which is the
+    // normal case now that both ride on one port.
+    var out = [''];
+    if (base && out.indexOf(base) === -1) out.push(base);
     var o = originBase();
     if (o && out.indexOf(o) === -1) out.push(o);
-    if (!out.length && o) out.push(o);
     return out;
   }
   // Try every base in turn, and retry once, so a transient failure or a
@@ -186,7 +188,9 @@
       })
       .catch(function (e) {
         busy(tile, false);
-        note(tile, 'Could not reach the phone: ' + String(e && e.message ? e.message : e).slice(0, 60));
+        var msg = String(e && e.message ? e.message : e).slice(0, 80);
+        console.error('launcher: bridge fetch failed, bases=', bridgeBases(), 'err=', msg);
+        note(tile, 'Could not reach the phone: ' + msg);
       });
   }
 
