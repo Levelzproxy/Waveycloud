@@ -45,6 +45,9 @@ jobs:
           echo "bridge exec: $(adb -s localhost:5555 shell getprop ro.enable.native.bridge.exec)"
           echo "abilist64: $(adb -s localhost:5555 shell getprop ro.product.cpu.abilist64)"
           echo "abilist32: $(adb -s localhost:5555 shell getprop ro.product.cpu.abilist32)"
+          echo "isa.arm64: $(adb -s localhost:5555 shell getprop ro.dalvik.vm.isa.arm64)"
+          echo "isa.arm: $(adb -s localhost:5555 shell getprop ro.dalvik.vm.isa.arm)"
+          echo "ndk.version: $(adb -s localhost:5555 shell getprop ro.ndk_translation.version)"
 
       - name: install
         run: |
