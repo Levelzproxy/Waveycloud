@@ -688,12 +688,16 @@ jobs:
           cp scripts/keyd.js /tmp/keyd.js
           cp scripts/keys.js /tmp/keys.body.js
           cp scripts/launcher.js /tmp/launcher.js
+          cp scripts/proxy.js /tmp/proxy.js
+          # ws-scrcpy on 8002, keyd on 8001, proxy on 8000 - one tunnel covers both.
+          printf 'server:\n  - secure: false\n    port: 8002\n' > /tmp/ws-config.yml
 
           set -x
-          cd client/dist && nohup node index.js > /tmp/ws.log 2>&1 &
+          ( cd client/dist && WS_SCRCPY_CONFIG=/tmp/ws-config.yml nohup node index.js > /tmp/ws.log 2>&1 ) &
           DEV_W=${DEV_W:-640} DEV_H=${DEV_H:-360} JUMP_X="$JUMP_X" JUMP_Y="$JUMP_Y" \
             APP_PACKAGES="$APP_PACKAGES" \
             nohup node /tmp/keyd.js > /tmp/keyd.log 2>&1 &
+          nohup node /tmp/proxy.js > /tmp/proxy.log 2>&1 &
           sleep 5
 
           curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o cloudflared \
@@ -774,10 +778,11 @@ jobs:
           # add-mask is the belt to that braces - if some later command ever
           # echoes the link, GitHub prints *** instead.
           set +x
+          # One tunnel on 8000 reaches both the stream and the key bridge (via
+          # the proxy), so there is no second tunnel to fail.
           URL=$(quick_tunnel 8000 /tmp/tunnel.log)
-          KURL=$(quick_tunnel 8001 /tmp/tunnel2.log)
+          KURL="$URL"
           if [ -n "$URL" ]; then echo "::add-mask::$URL"; fi
-          if [ -n "$KURL" ]; then echo "::add-mask::$KURL"; fi
           if [ -z "$URL" ]; then
             echo "TUNNEL FAILED: no public URL from cloudflared, localhost.run or pinggy"
             sed -E 's#https?://[^[:space:]"<>]+#<link hidden>#g' /tmp/tunnel.log 2>/dev/null | tail -n 20 || true
@@ -809,7 +814,7 @@ jobs:
           if [ -n "$KURL" ]; then
             echo "WASD + SPACE bridge ready (space = jump; the page finds the bridge by itself)"
           else
-            echo "WASD bridge OFF - no key tunnel"
+            echo "WASD bridge OFF - no tunnel"
           fi
 
           # --- what the visitor sees on their first frame ------------------
