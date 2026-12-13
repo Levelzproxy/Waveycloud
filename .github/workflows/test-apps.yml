@@ -41,6 +41,10 @@ jobs:
           done
           adb devices
           echo "abis: $(adb -s localhost:5555 shell getprop ro.product.cpu.abilist)"
+          echo "bridge: $(adb -s localhost:5555 shell getprop ro.dalvik.vm.native.bridge)"
+          echo "bridge exec: $(adb -s localhost:5555 shell getprop ro.enable.native.bridge.exec)"
+          echo "abilist64: $(adb -s localhost:5555 shell getprop ro.product.cpu.abilist64)"
+          echo "abilist32: $(adb -s localhost:5555 shell getprop ro.product.cpu.abilist32)"
 
       - name: install
         run: |
