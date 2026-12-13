@@ -12,7 +12,9 @@
 //
 // window.__KEYURL / __DEVW / __DEVH are prepended by the workflow.
 (function () {
-  var base = window.__KEYURL || '';
+  // Falls back to the page's own origin when __KEYURL is empty (proxy setup),
+  // so the typing/k bridge still resolves even without a separate key tunnel.
+  var base = window.__KEYURL || window.location.origin || '';
 
   // ---- 0. never touch the game while a text field is being typed into -----
   // Typing in Roblox's chat puts a keyboard on the phone's screen, and every
