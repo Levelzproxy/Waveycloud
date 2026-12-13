@@ -111,8 +111,13 @@ jobs:
             adb -s localhost:5555 shell "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $pkg" || true
             echo "=== launching $pkg ==="
             adb -s localhost:5555 logcat -c
-            echo "-- am start --"
-            adb -s localhost:5555 shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $pkg || true
+            echo "-- am start explicit component --"
+            case "$pkg" in
+              com.block.juggle) COMP="com.block.juggle/org.cocos2dx.javascript.AppActivity.Default" ;;
+              com.supercell.brawlstars) COMP="com.supercell.brawlstars/.GameApp" ;;
+              *) COMP="" ;;
+            esac
+            if [ -n "$COMP" ]; then adb -s localhost:5555 shell am start -n "$COMP" || true; fi
             sleep 5
             echo "-- monkey fallback --"
             adb -s localhost:5555 shell monkey -p $pkg -c android.intent.category.LAUNCHER 1 || true
