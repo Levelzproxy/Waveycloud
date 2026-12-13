@@ -370,8 +370,8 @@ jobs:
               PARTS=""
               for p in $(find "/tmp/apps/$ID" -name '*.apk'); do
                 case "$(basename "$p")" in
-                  *arm64_v8a*) echo "$ABIS" | grep -q 'arm64-v8a' && PARTS="$PARTS $p" ;;
-                  *armeabi_v7a*) echo "$ABIS" | grep -q 'armeabi-v7a' && PARTS="$PARTS $p" ;;
+                  *arm64_v8a*) PARTS="$PARTS $p" ;;   # always keep: translator image runs arm64 code
+                  *armeabi_v7a*) PARTS="$PARTS $p" ;;  # keep: arm64 runs v7a via compat
                   *x86_64*) echo "$ABIS" | grep -q 'x86_64' && PARTS="$PARTS $p" ;;
                   *x86*) echo "$ABIS" | grep -qw 'x86' && PARTS="$PARTS $p" ;;
                   *) PARTS="$PARTS $p" ;;
@@ -431,6 +431,8 @@ jobs:
 
           echo "--- apps the phone reports ---"
           adb -s localhost:5555 shell pm list packages 2>/dev/null | grep -E 'roblox|epicgames|block\.juggle|brawlstars' || true
+          echo "--- recent game logcat (crash hints) ---"
+          adb -s localhost:5555 logcat -d 2>/dev/null | grep -iE 'block\.juggle|brawlstars|AndroidRuntime|FATAL EXCEPTION' | tail -n 25 || true
 
       - name: Install and stream
         run: |
@@ -704,12 +706,27 @@ jobs:
           printf 'server:\n  - secure: false\n    port: 8002\n' > /tmp/ws-config.yml
 
           set -x
-          ( cd client/dist && WS_SCRCPY_CONFIG=/tmp/ws-config.yml nohup node index.js > /tmp/ws.log 2>&1 ) &
-          DEV_W=${DEV_W:-640} DEV_H=${DEV_H:-360} JUMP_X="$JUMP_X" JUMP_Y="$JUMP_Y" \
-            APP_PACKAGES="$APP_PACKAGES" \
-            nohup node /tmp/keyd.js > /tmp/keyd.log 2>&1 &
-          nohup node /tmp/proxy.js > /tmp/proxy.log 2>&1 &
-          sleep 5
+          # Supervise each process: if one dies (adb hiccup, port clash), it
+          # comes back instead of leaving the visitor with a dead phone.
+          ( while true; do ( cd client/dist && WS_SCRCPY_CONFIG=/tmp/ws-config.yml node index.js ); echo "ws-scrcpy exited ($?), restarting"; sleep 2; done ) > /tmp/ws.log 2>&1 &
+          ( while true; do DEV_W="${DEV_W:-640}" DEV_H="${DEV_H:-360}" JUMP_X="$JUMP_X" JUMP_Y="$JUMP_Y" APP_PACKAGES="$APP_PACKAGES" node /tmp/keyd.js; echo "keyd exited ($?), restarting"; sleep 2; done ) > /tmp/keyd.log 2>&1 &
+          ( while true; do node /tmp/proxy.js; echo "proxy exited ($?), restarting"; sleep 2; done ) > /tmp/proxy.log 2>&1 &
+          sleep 6
+          # Fail loudly here instead of handing the visitor a broken phone.
+          for i in 1 2 3 4 5; do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:8000/apps >/dev/null 2>&1; then
+              echo "BRIDGE HEALTH: ok (proxy + keyd responding on 8000)"
+              break
+            fi
+            echo "BRIDGE HEALTH: attempt $i failed - proxy or keyd not ready yet"
+            tail -n 3 /tmp/proxy.log /tmp/keyd.log 2>/dev/null || true
+            sleep 3
+          done
+          if ! curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 || ! curl -fsS http://127.0.0.1:8000/apps >/dev/null 2>&1; then
+            echo "BRIDGE FAILED: proxy or keyd is not responding on 8000 - see /tmp/proxy.log and /tmp/keyd.log above"
+            echo "--- proxy.log ---"; tail -n 20 /tmp/proxy.log || true
+            echo "--- keyd.log ---"; tail -n 20 /tmp/keyd.log || true
+          fi
 
           curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o cloudflared \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
