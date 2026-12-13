@@ -21,7 +21,7 @@ const APP_PACKAGES = (process.env.APP_PACKAGES || '')
   .split(/\s+/)
   .filter(Boolean);
 
-const sh = spawn('adb', ['-s', '127.0.0.1:5555', 'shell']);
+const sh = spawn('adb', ['-s', 'localhost:5555', 'shell']);
 sh.stdout.resume();
 sh.stderr.resume();
 sh.on('error', (e) => {
@@ -34,7 +34,7 @@ let lastError = '';
 let lastCommand = '';
 
 function readRotation() {
-  exec('adb -s 127.0.0.1:5555 shell dumpsys input | grep -m1 -i SurfaceOrientation', (err, out) => {
+  exec('adb -s localhost:5555 shell dumpsys input | grep -m1 -i SurfaceOrientation', (err, out) => {
     if (err) {
       lastError = String(err.message).slice(0, 120);
       return;
@@ -152,7 +152,7 @@ let imeVisible = false;
 let imeSamples = 0;
 let imeSeen = '';
 
-const imeShell = spawn('adb', ['-s', '127.0.0.1:5555', 'shell']);
+const imeShell = spawn('adb', ['-s', 'localhost:5555', 'shell']);
 imeShell.stderr.resume();
 imeShell.on('error', () => {});
 imeShell.on('exit', () => {
@@ -209,7 +209,7 @@ function refreshInstalled() {
     installed = new Set();
     return;
   }
-  exec('adb -s 127.0.0.1:5555 shell pm list packages', { maxBuffer: 1 << 22 }, (err, out) => {
+  exec('adb -s localhost:5555 shell pm list packages', { maxBuffer: 1 << 22 }, (err, out) => {
     if (err) return;
     const set = new Set();
     String(out)
@@ -231,7 +231,7 @@ setInterval(refreshInstalled, 15000).unref();
 function niceApp(pkg) {
   const inner =
     'for p in $(pidof ' + pkg + '); do for t in /proc/$p/task/*; do renice -n -8 -p ${t##*/} >/dev/null 2>&1; done; done';
-  exec("adb -s 127.0.0.1:5555 shell '" + inner + "'", () => {});
+  exec("adb -s localhost:5555 shell '" + inner + "'", () => {});
 }
 
 // `am start` with only the package resolves the launcher activity itself, so a
@@ -239,7 +239,7 @@ function niceApp(pkg) {
 // that intent is refused.
 function startApp(pkg, done) {
   exec(
-    `adb -s 127.0.0.1:5555 shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${pkg}`,
+    `adb -s localhost:5555 shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${pkg}`,
     (err, out) => {
       const first = String(out || '');
       if (!err && /Starting:|Activity:/i.test(first)) {
@@ -247,7 +247,7 @@ function startApp(pkg, done) {
         return done(true, 'am start');
       }
       exec(
-        `adb -s 127.0.0.1:5555 shell monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`,
+        `adb -s localhost:5555 shell monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`,
         (err2, out2) => {
           const second = String(out2 || '');
           if (!err2 && !/No activities found|monkey aborted/i.test(second)) {
