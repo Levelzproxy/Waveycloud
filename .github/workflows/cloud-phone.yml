@@ -367,13 +367,25 @@ jobs:
               # CPU, screen density and language. Keep the base and every split
               # that is not for another CPU - the old filter threw the arm64
               # split away, which is exactly the one a translated phone needs.
+              # If an arm64 split exists, drop the x86 splits entirely: the
+              # translator image runs arm64 code, and letting an x86 split win
+              # makes Android pick x86 libs that then fail to load.
+              HAS_ARM64=0
+              for p in $(find "/tmp/apps/$ID" -name '*.apk'); do
+                case "$(basename "$p")" in *arm64_v8a*) HAS_ARM64=1 ;; esac
+              done
+              # Block Blast ships an x86 copy of a native lib inside its arm64
+              # split; on an x86_64 host Android loads that copy and crashes.
+              # Delete those stray x86 libs so the arm64 build is the only one.
+              find "/tmp/apps/$ID" -type f -name '*x86*.so' -path '*arm64*' -delete 2>/dev/null || true
+              find "/tmp/apps/$ID" -type f -name 'libnesec-x86.so' -delete 2>/dev/null || true
               PARTS=""
               for p in $(find "/tmp/apps/$ID" -name '*.apk'); do
                 case "$(basename "$p")" in
                   *arm64_v8a*) PARTS="$PARTS $p" ;;   # always keep: translator image runs arm64 code
                   *armeabi_v7a*) PARTS="$PARTS $p" ;;  # keep: arm64 runs v7a via compat
-                  *x86_64*) echo "$ABIS" | grep -q 'x86_64' && PARTS="$PARTS $p" ;;
-                  *x86*) echo "$ABIS" | grep -qw 'x86' && PARTS="$PARTS $p" ;;
+                  *x86_64*) [ "$HAS_ARM64" = "0" ] && echo "$ABIS" | grep -q 'x86_64' && PARTS="$PARTS $p" ;;
+                  *x86*) [ "$HAS_ARM64" = "0" ] && echo "$ABIS" | grep -qw 'x86' && PARTS="$PARTS $p" ;;
                   *) PARTS="$PARTS $p" ;;
                 esac
               done
@@ -495,7 +507,7 @@ jobs:
             FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"2","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","DFIntCSGLevelOfDetailSwitchingDistance":"100","DFIntCSGLevelOfDetailSwitchingDistanceL12":"100","DFIntCSGLevelOfDetailSwitchingDistanceL23":"200","DFIntCSGLevelOfDetailSwitchingDistanceL34":"300"}'
             printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
             adb -s localhost:5555 root >/dev/null 2>&1 || true
-            sleep 4
+            sleep 2
             adb -s localhost:5555 push /tmp/ClientAppSettings.json /data/local/tmp/ClientAppSettings.json >/dev/null 2>&1 \
               && echo "ROBLOX QUALITY: flags in /data/local/tmp" || true
             adb -s localhost:5555 shell 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
@@ -534,13 +546,13 @@ jobs:
             # instead of guessing it.
             launch_roblox
             for _ in 1 2 3 4 5 6 7 8; do
-              sleep 4
+              sleep 2
               RBPID=$(adb -s localhost:5555 shell pidof com.roblox.client 2>/dev/null | tr -d '\r' || true)
               if [ -n "$RBPID" ]; then break; fi
             done
-            sleep 8    # let it write its default settings
+            sleep 5    # let it write its default settings
             adb -s localhost:5555 shell am force-stop com.roblox.client || true
-            sleep 3
+            sleep 2
 
             # Every adb call in this block is guarded. It runs before the tunnel,
             # so one transient failure here (adbd still restarting after `adb
@@ -586,12 +598,12 @@ jobs:
             (
               # The game starts when the visitor picks it in the page, not now,
               # so wait for its surface instead of for a fixed two minutes.
-              sleep 60
+              sleep 30
               LAYER=""
               for _ in $(seq 1 60); do
                 LAYER=$(adb -s localhost:5555 shell "dumpsys SurfaceFlinger --list" 2>/dev/null | tr -d '\r' | grep -i roblox | grep -i surfaceview | head -n1 || true)
                 if [ -n "$LAYER" ]; then break; fi
-                sleep 15
+                sleep 10
               done
               if [ -z "$LAYER" ]; then
                 echo "RENDER FPS: no Roblox surface found - the game is not drawing yet"
@@ -711,7 +723,7 @@ jobs:
           ( while true; do ( cd client/dist && WS_SCRCPY_CONFIG=/tmp/ws-config.yml node index.js ); echo "ws-scrcpy exited ($?), restarting"; sleep 2; done ) > /tmp/ws.log 2>&1 &
           ( while true; do DEV_W="${DEV_W:-640}" DEV_H="${DEV_H:-360}" JUMP_X="$JUMP_X" JUMP_Y="$JUMP_Y" APP_PACKAGES="$APP_PACKAGES" node /tmp/keyd.js; echo "keyd exited ($?), restarting"; sleep 2; done ) > /tmp/keyd.log 2>&1 &
           ( while true; do node /tmp/proxy.js; echo "proxy exited ($?), restarting"; sleep 2; done ) > /tmp/proxy.log 2>&1 &
-          sleep 6
+          sleep 4
           # Fail loudly here instead of handing the visitor a broken phone.
           for i in 1 2 3 4 5; do
             if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:8000/apps >/dev/null 2>&1; then
@@ -762,7 +774,7 @@ jobs:
               done
               kill "$CF_PID" 2>/dev/null || true
               echo "cloudflared attempt $attempt gave no URL for port $1" >&2
-              sleep 15
+              sleep 10
             done
             # Fallback 1: srv.us -- free SSH tunnel, no account, no card, no
             # hour-long cap, TLS terminated for us. The name it hands out is
