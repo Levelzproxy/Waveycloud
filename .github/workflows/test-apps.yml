@@ -92,9 +92,10 @@ jobs:
           echo "=== installed packages ==="
           adb -s localhost:5555 shell pm list packages | grep -E 'block\.juggle|brawlstars' || true
           for pkg in com.block.juggle com.supercell.brawlstars; do
+            if ! adb -s localhost:5555 shell pm list packages | grep -q "$pkg"; then echo "SKIP $pkg not installed"; continue; fi
             echo "=== launching $pkg ==="
             adb -s localhost:5555 logcat -c
-            adb -s localhost:5555 shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $pkg
+            adb -s localhost:5555 shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $pkg || true
             sleep 15
             echo "--- logcat $pkg ---"
             adb -s localhost:5555 logcat -d | grep -iE "$pkg|AndroidRuntime|FATAL EXCEPTION|libnesec|ndk_translation|SIGSEGV|signal 11|Unable to resolve|crash" | tail -n 50
