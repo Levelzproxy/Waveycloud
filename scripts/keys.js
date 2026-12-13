@@ -14,6 +14,37 @@
 (function () {
   var base = window.__KEYURL || '';
 
+  // ---- 0. never touch the game while a text field is being typed into -----
+  // Typing in Roblox's chat puts a keyboard on the phone's screen, and every
+  // letter typed on this keyboard also used to drag the thumbstick and tap the
+  // jump button. The phone-side bridge answers "is a keyboard up?" (the window
+  // manager's own keyboard window, which is cheap to read) and the keys below
+  // are ignored while it says yes. 400ms is the page's share of the delay; the
+  // phone answers every 500ms, so the worst case is under a second.
+  var phoneTyping = false;
+  // Second, page-side guard for the same problem. The phone's answer takes up
+  // to a second to arrive, and while it is stale a W press would put a finger
+  // down on the on-screen keyboard - which is exactly how typing gained extra
+  // letters. So any key that is not one of the four movement keys or space
+  // means a text field is being used: hold the game controls off for 1.5s.
+  // Movement keys never set this, so walking never pauses itself.
+  var typedAt = 0;
+  var TYPING_HOLD = 1500;
+  if (base) {
+    setInterval(function () {
+      fetch(base + '/typing', { cache: 'no-store' })
+        .then(function (r) {
+          return r.json();
+        })
+        .then(function (d) {
+          var t = !!(d && d.typing);
+          if (t && !phoneTyping) releaseStick(), releaseJump();
+          phoneTyping = t;
+        })
+        .catch(function () {});
+    }, 400);
+  }
+
   // ---- 1. auto-open the stream -------------------------------------------
   var opened = false;
   function autoOpen() {
@@ -53,6 +84,17 @@
         keepalive: true,
       });
     } catch (e) {}
+  }
+
+  function isTextKey(e) {
+    var k = e.key;
+    if (!k) return false;
+    if (k === 'Shift' || k === 'Control' || k === 'Alt' || k === 'Meta' || k === 'CapsLock') return false;
+    return k.length === 1 || k === 'Backspace' || k === 'Enter' || k === 'Delete';
+  }
+
+  function controlsPaused() {
+    return phoneTyping || window.__launcherOpen || Date.now() - typedAt < TYPING_HOLD;
   }
 
   function typing(t) {
@@ -272,7 +314,11 @@
     'keydown',
     function (e) {
       var k = map[e.code];
-      if (!k || typing(e.target)) return;
+      if (!k) {
+        if (isTextKey(e)) typedAt = Date.now();
+        return;
+      }
+      if (typing(e.target) || controlsPaused()) return;
       e.preventDefault();
       if (k === 'jump') {
         if (held.jump) return;
