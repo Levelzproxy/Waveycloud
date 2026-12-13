@@ -9,9 +9,12 @@
 // instead of starting something on the phone (Fortnite is the one that needs
 // this - its app is arm64-only and it refuses to run on this phone).
 //
-// window.__KEYURL / __APPS are prepended by the workflow.
-(function () {
-  var base = window.__KEYURL || '';
+  // window.__KEYURL / __APPS are prepended by the workflow. When the key
+  // bridge is proxied onto the same origin as the stream page (the current
+  // setup), __KEYURL is empty and the page falls back to its own origin, so
+  // the bridge is still reachable.
+  (function () {
+  var base = window.__KEYURL || window.location.origin || '';
   var apps = Array.isArray(window.__APPS) ? window.__APPS : [];
   if (!apps.length) return;
   if ((location.hash || '').indexOf('action=stream') === -1) return;
@@ -147,9 +150,9 @@
         }
         note(tile, (d && (d.message || d.detail)) || 'The phone could not open it.');
       })
-      .catch(function () {
+      .catch(function (e) {
         busy(tile, false);
-        note(tile, 'Could not reach the phone.');
+        note(tile, 'Could not reach the phone: ' + String(e && e.message ? e.message : e).slice(0, 60));
       });
   }
 
