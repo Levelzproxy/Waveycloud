@@ -908,4 +908,18 @@ jobs:
 
           # Keep the phone alive as long as the job budget allows (~5h45m),
           # which is what the site shows as the session clock.
-          sleep 20000
+          # --- debug: dump bridge logs ---
+          echo "===== proxy.log (tail) ====="
+          tail -n 40 /tmp/proxy.log 2>/dev/null || true
+          echo "===== keyd.log (tail) ====="
+          tail -n 40 /tmp/keyd.log 2>/dev/null || true
+          echo "===== ws.log (tail) ====="
+          tail -n 20 /tmp/ws.log 2>/dev/null || true
+          echo "===== bridge health re-check ====="
+          curl -sS -m 5 http://127.0.0.1:8000/health; echo
+          curl -sS -m 5 http://127.0.0.1:8000/apps; echo
+          echo "===== proxy process ====="
+          pgrep -af "proxy.js" || echo "proxy NOT running"
+          pgrep -af "keyd.js" || echo "keyd NOT running"
+
+          sleep 120
