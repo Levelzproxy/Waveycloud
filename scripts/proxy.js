@@ -57,5 +57,5 @@ const server = http.createServer((req, res) => {
   proxyHttp(req, res, isBridgePath(pathname) ? KEYD_PORT : WSSCRCPY_PORT);
 });
 server.on('upgrade', (req, socket, head) => proxyUpgrade(req, socket, head, WSSCRCPY_PORT));
-server.listen(8000, () => console.log('proxy listening on 8000 (bridge + stream)'));
-server.on('error', (e) => { console.error('proxy failed:', e.message); process.exit(1); });
+server.listen(8000, '0.0.0.0', () => console.log('proxy listening on 8000 (bridge + stream)'));
+server.on('error', (e) => { console.error('proxy failed to bind:', e.message); process.exit(1); });
