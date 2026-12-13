@@ -48,6 +48,7 @@ jobs:
           echo "isa.arm64: $(adb -s localhost:5555 shell getprop ro.dalvik.vm.isa.arm64)"
           echo "isa.arm: $(adb -s localhost:5555 shell getprop ro.dalvik.vm.isa.arm)"
           echo "ndk.version: $(adb -s localhost:5555 shell getprop ro.ndk_translation.version)"
+          adb -s localhost:5555 shell "ls -l /system/lib64/libnb.so /system/lib64/libndk_translation.so 2>&1" || true
 
       - name: install
         run: |
