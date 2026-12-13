@@ -22,8 +22,9 @@
     "icon": "blockblast.jpg",
     "minBytes": 100000000,
     "download": [
+      "https://d.apkpure.net/b/XAPK/com.block.juggle?version=latest",
       "https://d.apkpure.com/b/XAPK/com.block.juggle?version=latest",
-      "https://d.apkpure.com/b/APK/com.block.juggle?version=latest"
+      "https://pool.apk.aptoide.com/superpocket/com-block-juggle-11090-77733937-a9dea8cd18eaa642696ffafe6466902d.apk"
     ]
   },
   {
@@ -35,6 +36,7 @@
     "icon": "brawlstars.png",
     "minBytes": 500000000,
     "download": [
+      "https://d.apkpure.net/b/XAPK/com.supercell.brawlstars?version=latest",
       "https://d.apkpure.com/b/XAPK/com.supercell.brawlstars?version=latest"
     ]
   },

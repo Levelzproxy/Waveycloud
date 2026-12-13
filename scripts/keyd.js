@@ -236,30 +236,55 @@ function niceApp(pkg) {
 
 // `am start` with only the package resolves the launcher activity itself, so a
 // renamed activity cannot break it; monkey is the fallback for images where
-// that intent is refused.
+// that intent is refused. Some apps (Block Blast, Brawl Stars) ship several
+// launcher activities and the package-only intent is ambiguous, so they get an
+// explicit component first.
+const LAUNCH_COMPONENTS = {
+  'com.block.juggle': 'com.block.juggle/org.cocos2dx.javascript.AppActivity.Default',
+  'com.supercell.brawlstars': 'com.supercell.brawlstars/.GameApp',
+};
+
+function tryAmStart(pkg, done) {
+  const comp = LAUNCH_COMPONENTS[pkg];
+  const cmd = comp
+    ? `adb -s localhost:5555 shell am start -n ${comp}`
+    : `adb -s localhost:5555 shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${pkg}`;
+  exec(cmd, (err, out) => {
+    const text = String(out || '');
+    if (!err && /Starting:|Activity:/i.test(text)) {
+      niceApp(pkg);
+      return done(true, 'am start');
+    }
+    done(false, text.trim().slice(0, 200));
+  });
+}
+
 function startApp(pkg, done) {
-  exec(
-    `adb -s localhost:5555 shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${pkg}`,
-    (err, out) => {
-      const first = String(out || '');
-      if (!err && /Starting:|Activity:/i.test(first)) {
-        niceApp(pkg);
-        return done(true, 'am start');
-      }
-      exec(
-        `adb -s localhost:5555 shell monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`,
-        (err2, out2) => {
-          const second = String(out2 || '');
-          if (!err2 && !/No activities found|monkey aborted/i.test(second)) {
-            niceApp(pkg);
-            return done(true, 'monkey');
-          }
-          const why = (first || second || String((err2 || err || {}).message || '')).trim();
-          done(false, why.slice(0, 200) || 'the phone refused to start it');
-        },
-      );
-    },
-  );
+  tryAmStart(pkg, (ok, detail) => {
+    if (ok) return done(true, detail);
+    exec(
+      `adb -s localhost:5555 shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${pkg}`,
+      (err, out) => {
+        const first = String(out || '');
+        if (!err && /Starting:|Activity:/i.test(first)) {
+          niceApp(pkg);
+          return done(true, 'am start');
+        }
+        exec(
+          `adb -s localhost:5555 shell monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`,
+          (err2, out2) => {
+            const second = String(out2 || '');
+            if (!err2 && !/No activities found|monkey aborted/i.test(second)) {
+              niceApp(pkg);
+              return done(true, 'monkey');
+            }
+            const why = (first || second || String((err2 || err || {}).message || '')).trim();
+            done(false, why.slice(0, 200) || 'the phone refused to start it');
+          },
+        );
+      },
+    );
+  });
 }
 
 http

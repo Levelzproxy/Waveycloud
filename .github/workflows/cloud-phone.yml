@@ -63,7 +63,7 @@ permissions:
 
 jobs:
   phone:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 355
     # Inputs arrive as env, never pasted into the shell text, so a strange
     # value can not turn into commands.
@@ -110,18 +110,17 @@ jobs:
           # line boots and answers adb but has no framebuffer, so scrcpy shows
           # nothing there.
           #
-          # The images below are redroid with Google's libndk_translation added
-          # (the ARM-to-x86 translator the Android Studio emulator uses). Every
-          # phone game with native code - Brawl Stars, Block Blast - ships arm64
-          # only, and a stock redroid image advertises arm64 but has no
-          # translator, so those APKs install and then crash on launch.
+          # This runner is arm64, so redroid runs Android natively: no
+          # translator is needed and arm64-only games (Brawl Stars, Block Blast)
+          # launch instead of crashing in their protection layers.
           ANDROID="${{ github.event.inputs.android }}"
           ANDROID="${ANDROID:-15}"
           case "$ANDROID" in
-            11) IMG="erstt/redroid:11.0.0_ndk_ChromeOS" ;;
-            12) IMG="erstt/redroid:12.0.0_ndk_ChromeOS" ;;
-            13) IMG="erstt/redroid:13.0.0_ndk_ChromeOS" ;;
-            *)  IMG="erstt/redroid:15.0.0_ndk_AVD" ;;
+            11) IMG="redroid/redroid:11.0.0-latest" ;;
+            12) IMG="redroid/redroid:12.0.0_64only-latest" ;;
+            13) IMG="redroid/redroid:13.0.0_64only-latest" ;;
+            14) IMG="redroid/redroid:14.0.0_64only-latest" ;;
+            *)  IMG="redroid/redroid:15.0.0_64only-latest" ;;
           esac
           echo "image: $IMG"
           if docker pull -q "$IMG" >/dev/null 2>&1; then
@@ -413,7 +412,7 @@ jobs:
           # word and never auto-capitalises, so what is typed is what lands in
           # Roblox's chat box. It ships an x86_64 build, so it runs here.
           KB=/tmp/unexpected-keyboard.apk
-          if curl -fL --retry 3 --max-time 300 --compressed \
+          if echo "$ABIS" | grep -q 'x86' && curl -fL --retry 3 --max-time 300 --compressed \
                -o "$KB" https://f-droid.org/repo/juloo.keyboard2_58.apk \
              && adb -s localhost:5555 install -r "$KB" >/dev/null 2>&1; then
             # `ime list -s` shows only keyboards that are already ENABLED, so
@@ -438,7 +437,11 @@ jobs:
             # still rewrite words in some text fields. Nothing here needs it.
             adb -s localhost:5555 shell settings put secure spell_checker_enabled 0 >/dev/null 2>&1 || true
           else
-            echo "TYPING: could not install the no-autocorrect keyboard - chat text may still be autocorrected"
+            if echo "$ABIS" | grep -q 'x86'; then
+              echo "TYPING: could not install the no-autocorrect keyboard - chat text may still be autocorrected"
+            else
+              echo "TYPING: no x86 keyboard build on this arm64 phone - chat text may still be autocorrected"
+            fi
           fi
 
           echo "--- apps the phone reports ---"
@@ -741,7 +744,7 @@ jobs:
           fi
 
           curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o cloudflared \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
           chmod +x cloudflared
           # http2 = plain TCP 443. School/guest wifi often blocks the UDP that
           # cloudflared's default QUIC transport needs, which shows up as stutter.
