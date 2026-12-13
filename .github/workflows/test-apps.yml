@@ -31,7 +31,9 @@ jobs:
             androidboot.redroid_height=360 \
             androidboot.redroid_dpi=160 \
             androidboot.redroid_fps=60 \
-            androidboot.redroid_gpu_mode=guest
+            androidboot.redroid_gpu_mode=guest \
+            ro.dalvik.vm.native.bridge=libndk_translation.so \
+            ro.ndk_translation.version=0.2.3
           for i in $(seq 1 60); do
             adb connect localhost:5555 >/dev/null 2>&1 || true
             if adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
