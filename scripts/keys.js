@@ -36,7 +36,7 @@
     setInterval(function () {
       fetch(base + '/typing', { cache: 'no-store' })
         .then(function (r) {
-          return r.json();
+          return r.text().then(function (t) { try { return JSON.parse(t); } catch (e) { return null; } });
         })
         .then(function (d) {
           var t = !!(d && d.typing);
