@@ -1,0 +1,93 @@
+name: test-arm
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: modules
+        run: |
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
+          sudo mkdir -p /dev/binderfs
+          sudo mount -t binder binder /dev/binderfs || true
+          command -v adb >/dev/null || sudo apt-get install -y -qq adb
+          command -v unzip >/dev/null || sudo apt-get install -y -qq unzip
+          command -v curl >/dev/null || sudo apt-get install -y -qq curl
+
+      - name: redroid
+        run: |
+          sudo service docker start || true
+          docker pull redroid/redroid:15.0.0_64only-latest
+          mkdir -p "$HOME/data"
+          docker run -d --privileged --name redroid --memory 8g --cpus 4 \
+            -v "$HOME/data:/data" -p 127.0.0.1:5555:5555 \
+            redroid/redroid:15.0.0_64only-latest \
+            androidboot.redroid_width=640 \
+            androidboot.redroid_height=360 \
+            androidboot.redroid_dpi=160 \
+            androidboot.redroid_fps=60 \
+            androidboot.redroid_gpu_mode=guest
+          for i in $(seq 1 60); do
+            adb connect localhost:5555 >/dev/null 2>&1 || true
+            if adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
+              echo "booted after $((i*5))s"; break
+            fi
+            sleep 5
+          done
+          adb devices
+          echo "abis: $(adb -s localhost:5555 shell getprop ro.product.cpu.abilist)"
+
+      - name: install
+        run: |
+          set -u
+          mkdir -p /tmp/apps
+          python3 -m venv /tmp/dl >/dev/null 2>&1 || true
+          /tmp/dl/bin/pip install -q cloudscraper >/dev/null 2>&1 || true
+          fetch_one() {
+            ID=$1; PKG=$2; MIN=$3; URL=$4
+            DEST=/tmp/apps/$ID.xapk
+            /tmp/dl/bin/python scripts/fetch.py "$URL" "$DEST" 2>&1 || true
+            size=$(stat -c%s "$DEST" 2>/dev/null || echo 0)
+            echo "$ID size=$size"
+            if [ "$size" -lt "$MIN" ]; then echo "DOWNLOAD FAILED $ID"; return 1; fi
+            if unzip -l "$DEST" 2>/dev/null | grep -q 'AndroidManifest.xml'; then
+              adb -s localhost:5555 install -r -g "$DEST" && echo "INSTALLED $ID direct"
+              rm -f "$DEST"; return
+            fi
+            rm -rf /tmp/apps/$ID; mkdir -p /tmp/apps/$ID
+            unzip -o -q "$DEST" -d /tmp/apps/$ID
+            rm -f "$DEST"
+            PARTS=""
+            for p in $(find /tmp/apps/$ID -name '*.apk'); do PARTS="$PARTS $p"; done
+            echo "parts $ID:$PARTS"
+            adb -s localhost:5555 install-multiple -r -g $PARTS && echo "INSTALLED $ID split"
+            rm -rf /tmp/apps/$ID
+          }
+          for u in "https://d.apkpure.net/b/XAPK/com.block.juggle?version=latest"; do
+            fetch_one blockblast com.block.juggle 100000000 "$u" && break
+          done
+          for u in "https://d.apkpure.net/b/XAPK/com.supercell.brawlstars?version=latest"; do
+            fetch_one brawlstars com.supercell.brawlstars 500000000 "$u" && break
+          done
+
+      - name: launch
+        run: |
+          for pkg in com.block.juggle com.supercell.brawlstars; do
+            if ! adb -s localhost:5555 shell pm list packages | grep -q "$pkg"; then echo "SKIP $pkg not installed"; continue; fi
+            echo "=== launching $pkg ==="
+            adb -s localhost:5555 logcat -c
+            case "$pkg" in
+              com.block.juggle) COMP="com.block.juggle/org.cocos2dx.javascript.AppActivity.Default" ;;
+              com.supercell.brawlstars) COMP="com.supercell.brawlstars/.GameApp" ;;
+              *) COMP="" ;;
+            esac
+            if [ -n "$COMP" ]; then adb -s localhost:5555 shell am start -n "$COMP" || true; fi
+            sleep 8
+            echo "--- logcat $pkg ---"
+            adb -s localhost:5555 logcat -d | grep -iE "$pkg|AndroidRuntime|FATAL|crash" | tail -n 20
+          done
