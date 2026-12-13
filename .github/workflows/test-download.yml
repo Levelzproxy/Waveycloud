@@ -1,0 +1,43 @@
+name: test-download
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: download test
+        run: |
+          python3 -m venv /tmp/dl >/dev/null 2>&1 || true
+          /tmp/dl/bin/pip install -q cloudscraper >/dev/null 2>&1 || true
+          cat > /tmp/td.py <<'PY'
+import sys, cloudscraper
+s = cloudscraper.create_scraper()
+url = sys.argv[1]
+try:
+    r = s.get(url, stream=True, timeout=120)
+    n=0
+    for c in r.iter_content(1<<20):
+        n += len(c)
+        if n > 1_000_000: break
+    print(f"{r.status_code} CL={r.headers.get('content-length')} CT={r.headers.get('content-type')} read={n}")
+    r.close()
+except Exception as e:
+    print(f"ERR {type(e).__name__}: {str(e)[:150]}")
+PY
+          urls=(
+            "https://d.apkpure.com/b/XAPK/com.block.juggle?version=latest"
+            "https://d.apkpure.net/b/XAPK/com.block.juggle?version=latest"
+            "https://d.apkpure.com/b/XAPK/com.block.juggle?versionCode=11180&nc=arm64-v8a&sv=25"
+            "https://pool.apk.aptoide.com/superpocket/com-block-juggle-11090-77733937-a9dea8cd18eaa642696ffafe6466902d.apk"
+            "https://d.apkpure.com/b/XAPK/com.supercell.brawlstars?version=latest"
+            "https://d.apkpure.net/b/XAPK/com.supercell.brawlstars?version=latest"
+            "https://d.apkpure.com/b/XAPK/com.supercell.brawlstars?versionCode=70888&nc=arm64-v8a&sv=32"
+          )
+          for u in "${urls[@]}"; do
+            echo "URL: $u"
+            /tmp/dl/bin/python /tmp/td.py "$u"
+          done
