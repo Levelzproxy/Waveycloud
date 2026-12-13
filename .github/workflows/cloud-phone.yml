@@ -434,6 +434,17 @@ jobs:
 
       - name: Install and stream
         run: |
+          # Fail early and loudly if the uploaded files are missing, instead of
+          # producing a page with no phone behind it.
+          for f in scripts/apps.json scripts/keyd.js scripts/keys.js scripts/launcher.js scripts/proxy.js; do
+            if [ ! -f "$f" ]; then
+              echo "MISSING FILE: $f"
+              echo "Upload the changed files from download/ (see download/README.txt) and re-run."
+              exit 1
+            fi
+          done
+          echo "FILES OK: apps.json, keyd.js, keys.js, launcher.js, proxy.js present"
+
           set -x
           # The selector shows each app's own logo. They are read here and
           # inlined as data URIs, so the page carries them: scripts/icons/ is
