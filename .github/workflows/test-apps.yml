@@ -51,7 +51,7 @@ jobs:
           fetch_one() {
             ID=$1; PKG=$2; MIN=$3; URL=$4
             DEST=/tmp/apps/$ID.xapk
-            /tmp/dl/bin/python scripts/fetch.py "$URL" "$DEST" >/dev/null 2>&1 || true
+            /tmp/dl/bin/python scripts/fetch.py "$URL" "$DEST" 2>&1 || true
             size=$(stat -c%s "$DEST" 2>/dev/null || echo 0)
             echo "$ID size=$size"
             if [ "$size" -lt "$MIN" ]; then echo "DOWNLOAD FAILED $ID"; return; fi
