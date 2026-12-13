@@ -99,10 +99,43 @@
       catch (e) { throw new Error('HTTP ' + r.status + ': ' + String(t).slice(0, 80)); }
     });
   }
+  function originBase() {
+    try { return window.location.origin || ''; } catch (e) { return ''; }
+  }
+  function bridgeBases() {
+    var out = [];
+    if (base) out.push(base);
+    var o = originBase();
+    if (o && out.indexOf(o) === -1) out.push(o);
+    if (!out.length && o) out.push(o);
+    return out;
+  }
+  // Try every base in turn, and retry once, so a transient failure or a
+  // downed tunnel does not immediately become "Could not reach the phone."
+  function fetchBridge(path, retries) {
+    retries = (retries === undefined) ? 1 : retries;
+    function run() {
+      var bases = bridgeBases();
+      var lastErr = null;
+      function step(idx) {
+        if (idx >= bases.length) return Promise.reject(lastErr || new Error('bridge unreachable'));
+        return fetch(bases[idx] + path, { cache: 'no-store' })
+          .then(readJson)
+          .catch(function (e) { lastErr = e; return step(idx + 1); });
+      }
+      return step(0);
+    }
+    function attempt(n) {
+      return run().catch(function (e) {
+        if (n > 0) return new Promise(function (res) { setTimeout(res, 800); }).then(function () { return attempt(n - 1); });
+        throw e;
+      });
+    }
+    return attempt(retries);
+  }
   function refresh() {
-    if (!base) return;
-    fetch(base + '/apps', { cache: 'no-store' })
-      .then(readJson)
+    if (!bridgeBases().length) return;
+    fetchBridge('/apps')
       .then(function (d) {
         var map = {};
         ((d && d.apps) || []).forEach(function (a) {
@@ -137,12 +170,11 @@
     }
     note(tile, '');
     busy(tile, true);
-    if (!base) {
+    if (!bridgeBases().length) {
       busy(tile, false);
       return note(tile, 'The phone bridge is offline - reload the page.');
     }
-    fetch(base + '/launch?pkg=' + encodeURIComponent(app.package), { cache: 'no-store' })
-      .then(readJson)
+    fetchBridge('/launch?pkg=' + encodeURIComponent(app.package))
       .then(function (d) {
         busy(tile, false);
         if (d && d.ok) return close();
