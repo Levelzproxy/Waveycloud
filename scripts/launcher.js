@@ -93,12 +93,16 @@
     });
   }
 
+  function readJson(r) {
+    return r.text().then(function (t) {
+      try { return JSON.parse(t); }
+      catch (e) { throw new Error('HTTP ' + r.status + ': ' + String(t).slice(0, 80)); }
+    });
+  }
   function refresh() {
     if (!base) return;
     fetch(base + '/apps', { cache: 'no-store' })
-      .then(function (r) {
-        return r.json();
-      })
+      .then(readJson)
       .then(function (d) {
         var map = {};
         ((d && d.apps) || []).forEach(function (a) {
@@ -138,9 +142,7 @@
       return note(tile, 'The phone bridge is offline - reload the page.');
     }
     fetch(base + '/launch?pkg=' + encodeURIComponent(app.package), { cache: 'no-store' })
-      .then(function (r) {
-        return r.json();
-      })
+      .then(readJson)
       .then(function (d) {
         busy(tile, false);
         if (d && d.ok) return close();
