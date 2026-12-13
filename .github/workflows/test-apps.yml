@@ -1,0 +1,103 @@
+name: test-apps
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: modules
+        run: |
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
+          sudo mkdir -p /dev/binderfs
+          sudo mount -t binder binder /dev/binderfs || true
+          command -v adb >/dev/null || sudo apt-get install -y -qq adb
+          command -v unzip >/dev/null || sudo apt-get install -y -qq unzip
+          command -v curl >/dev/null || sudo apt-get install -y -qq curl
+
+      - name: redroid
+        run: |
+          sudo service docker start || true
+          docker pull erstt/redroid:15.0.0_ndk_AVD
+          mkdir -p "$HOME/data"
+          docker run -d --privileged --name redroid --memory 8g --cpus 4 \
+            -v "$HOME/data:/data" -p 127.0.0.1:5555:5555 \
+            erstt/redroid:15.0.0_ndk_AVD \
+            androidboot.redroid_width=640 \
+            androidboot.redroid_height=360 \
+            androidboot.redroid_dpi=160 \
+            androidboot.redroid_fps=60 \
+            androidboot.redroid_gpu_mode=guest
+          for i in $(seq 1 60); do
+            adb connect localhost:5555 >/dev/null 2>&1 || true
+            if adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
+              echo "booted after $((i*5))s"; break
+            fi
+            sleep 5
+          done
+          adb devices
+          echo "abis: $(adb -s localhost:5555 shell getprop ro.product.cpu.abilist)"
+
+      - name: install
+        run: |
+          set -u
+          mkdir -p /tmp/apps
+          python3 -m venv /tmp/dl >/dev/null 2>&1 || true
+          /tmp/dl/bin/pip install -q cloudscraper >/dev/null 2>&1 || true
+          fetch_one() {
+            ID=$1; PKG=$2; MIN=$3; URL=$4
+            DEST=/tmp/apps/$ID.xapk
+            /tmp/dl/bin/python scripts/fetch.py "$URL" "$DEST" >/dev/null 2>&1 || true
+            size=$(stat -c%s "$DEST" 2>/dev/null || echo 0)
+            echo "$ID size=$size"
+            if [ "$size" -lt "$MIN" ]; then echo "DOWNLOAD FAILED $ID"; return; fi
+            if unzip -l "$DEST" 2>/dev/null | grep -q 'AndroidManifest.xml'; then
+              adb -s localhost:5555 install -r -g "$DEST" && echo "INSTALLED $ID direct"
+              rm -f "$DEST"; return
+            fi
+            rm -rf /tmp/apps/$ID; mkdir -p /tmp/apps/$ID
+            unzip -o -q "$DEST" -d /tmp/apps/$ID
+            rm -f "$DEST"
+            HAS_ARM64=0
+            for p in $(find /tmp/apps/$ID -name '*.apk'); do case "$(basename "$p")" in *arm64_v8a*) HAS_ARM64=1 ;; esac; done
+            find /tmp/apps/$ID -type f -name '*x86*.so' -path '*arm64*' -delete 2>/dev/null || true
+            find /tmp/apps/$ID -type f -name 'libnesec-x86.so' -delete 2>/dev/null || true
+            PARTS=""
+            for p in $(find /tmp/apps/$ID -name '*.apk'); do
+              case "$(basename "$p")" in
+                *arm64_v8a*) PARTS="$PARTS $p" ;;
+                *armeabi_v7a*) PARTS="$PARTS $p" ;;
+                *x86_64*) [ "$HAS_ARM64" = "0" ] && PARTS="$PARTS $p" ;;
+                *x86*) [ "$HAS_ARM64" = "0" ] && PARTS="$PARTS $p" ;;
+                *) PARTS="$PARTS $p" ;;
+              esac
+            done
+            echo "parts $ID:$PARTS"
+            adb -s localhost:5555 install-multiple -r -g $PARTS && echo "INSTALLED $ID split"
+            for o in $(find /tmp/apps/$ID -name '*.obb'); do
+              adb -s localhost:5555 shell mkdir -p "/sdcard/Android/obb/$PKG" >/dev/null 2>&1 || true
+              adb -s localhost:5555 push "$o" "/sdcard/Android/obb/$PKG/" && echo "OBB $ID"
+            done
+            rm -rf /tmp/apps/$ID
+          }
+          fetch_one blockblast com.block.juggle 100000000 "https://d.apkpure.com/b/XAPK/com.block.juggle?version=latest"
+          fetch_one brawlstars com.supercell.brawlstars 500000000 "https://d.apkpure.com/b/XAPK/com.supercell.brawlstars?version=latest"
+
+      - name: launch
+        run: |
+          echo "=== installed packages ==="
+          adb -s localhost:5555 shell pm list packages | grep -E 'block\.juggle|brawlstars' || true
+          for pkg in com.block.juggle com.supercell.brawlstars; do
+            echo "=== launching $pkg ==="
+            adb -s localhost:5555 logcat -c
+            adb -s localhost:5555 shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $pkg
+            sleep 15
+            echo "--- logcat $pkg ---"
+            adb -s localhost:5555 logcat -d | grep -iE "$pkg|AndroidRuntime|FATAL EXCEPTION|libnesec|ndk_translation|SIGSEGV|signal 11|Unable to resolve|crash" | tail -n 50
+            adb -s localhost:5555 shell am force-stop $pkg
+            sleep 3
+          done
