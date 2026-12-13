@@ -5,15 +5,28 @@
 // touches instead, and space taps the on-screen jump button the same way. The device boots landscape, but Roblox can still rotate it,
 // so the screen size is derived from the live SurfaceOrientation rather than
 // assumed -- that mismatch is what made earlier builds do nothing.
+//
+// This bridge also answers two questions the page cannot answer itself:
+//   /typing  is a text field taking input right now? (Android's keyboard window)
+//   /apps    which of scripts/apps.json is installed?  /launch?pkg= opens one.
+// The typing answer is the fix for "typing in chat also presses buttons": while
+// the keyboard window is up, every touch this bridge would send is refused.
 const http = require('http');
 const { spawn, exec } = require('child_process');
 
 const BASE_W = parseInt(process.env.DEV_W || '640', 10);
 const BASE_H = parseInt(process.env.DEV_H || '360', 10);
+const APP_PACKAGES = (process.env.APP_PACKAGES || '')
+  .trim()
+  .split(/\s+/)
+  .filter(Boolean);
 
-const sh = spawn('adb', ['-s', 'localhost:5555', 'shell']);
+const sh = spawn('adb', ['-s', '127.0.0.1:5555', 'shell']);
 sh.stdout.resume();
 sh.stderr.resume();
+sh.on('error', (e) => {
+  lastError = 'adb missing: ' + String(e.message).slice(0, 80);
+});
 sh.on('exit', () => process.exit(0));
 
 let rotation = 0;
@@ -21,7 +34,7 @@ let lastError = '';
 let lastCommand = '';
 
 function readRotation() {
-  exec('adb -s localhost:5555 shell dumpsys input | grep -m1 -i SurfaceOrientation', (err, out) => {
+  exec('adb -s 127.0.0.1:5555 shell dumpsys input | grep -m1 -i SurfaceOrientation', (err, out) => {
     if (err) {
       lastError = String(err.message).slice(0, 120);
       return;
@@ -127,12 +140,137 @@ function jump() {
   if (wasTouching) update();
 }
 
+/* ------------------------------------------------------- is a keyboard up? */
+// `dumpsys input_method` also dumps the keyboard app and takes over a second,
+// which is far too slow to poll while a game runs. The window manager's own
+// line for the keyboard window is small and is what UiAutomator-based tools
+// read for the same question. The poll runs on its own adb shell so a slow
+// dump can never sit in front of a movement command.
+const IME_MARK = '__ime__';
+let imeRaw = '';
+let imeVisible = false;
+let imeSamples = 0;
+let imeSeen = '';
+
+const imeShell = spawn('adb', ['-s', '127.0.0.1:5555', 'shell']);
+imeShell.stderr.resume();
+imeShell.on('error', () => {});
+imeShell.on('exit', () => {
+  imeVisible = false;
+});
+
+function forgetKeys() {
+  let had = false;
+  for (const k of Object.keys(held)) {
+    delete held[k];
+    had = true;
+  }
+  if (had) update();
+}
+
+imeShell.stdout.on('data', (d) => {
+  imeRaw += d.toString();
+  if (imeRaw.length > 65536) imeRaw = imeRaw.slice(-8192);
+  let at;
+  while ((at = imeRaw.indexOf(IME_MARK)) !== -1) {
+    const chunk = imeRaw.slice(0, at);
+    imeRaw = imeRaw.slice(at + IME_MARK.length);
+    const visible = /(?:isVisible|isOnScreen)=true/.test(chunk);
+    imeSamples += 1;
+    imeSeen = chunk.trim().slice(-160);
+    if (visible && !imeVisible) {
+      // A keyboard just opened. Let go of everything, so the key that opened a
+      // text field cannot also be a finger on the thumbstick or jump button.
+      forgetKeys();
+      release();
+      console.log('typing: keyboard opened - game touches paused');
+    } else if (!visible && imeVisible) {
+      console.log('typing: keyboard closed - game touches back on');
+    }
+    imeVisible = visible;
+  }
+});
+
+setInterval(() => {
+  try {
+    imeShell.stdin.write(
+      "dumpsys window InputMethod | grep -E 'isVisible=|isOnScreen='; echo " + IME_MARK + '\n',
+    );
+  } catch (e) {
+    lastError = 'ime shell closed: ' + String(e.message).slice(0, 80);
+  }
+}, 500).unref();
+
+/* ------------------------------------------------------------ app launching */
+let installed = null;
+
+function refreshInstalled() {
+  if (!APP_PACKAGES.length) {
+    installed = new Set();
+    return;
+  }
+  exec('adb -s 127.0.0.1:5555 shell pm list packages', { maxBuffer: 1 << 22 }, (err, out) => {
+    if (err) return;
+    const set = new Set();
+    String(out)
+      .split('\n')
+      .forEach((line) => {
+        const m = /^package:(\S+)/.exec(line.trim());
+        if (m) set.add(m[1]);
+      });
+    installed = set;
+  });
+}
+refreshInstalled();
+setInterval(refreshInstalled, 15000).unref();
+
+// Frame-time jitter is mostly scheduling: an app's render threads, the encoder
+// and Android's own services share four cores. Lift the app's threads above the
+// encoder's default priority as soon as it is up, which is why this lives here
+// and not in the workflow: the app starts when the visitor picks it.
+function niceApp(pkg) {
+  const inner =
+    'for p in $(pidof ' + pkg + '); do for t in /proc/$p/task/*; do renice -n -8 -p ${t##*/} >/dev/null 2>&1; done; done';
+  exec("adb -s 127.0.0.1:5555 shell '" + inner + "'", () => {});
+}
+
+// `am start` with only the package resolves the launcher activity itself, so a
+// renamed activity cannot break it; monkey is the fallback for images where
+// that intent is refused.
+function startApp(pkg, done) {
+  exec(
+    `adb -s 127.0.0.1:5555 shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${pkg}`,
+    (err, out) => {
+      const first = String(out || '');
+      if (!err && /Starting:|Activity:/i.test(first)) {
+        niceApp(pkg);
+        return done(true, 'am start');
+      }
+      exec(
+        `adb -s 127.0.0.1:5555 shell monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`,
+        (err2, out2) => {
+          const second = String(out2 || '');
+          if (!err2 && !/No activities found|monkey aborted/i.test(second)) {
+            niceApp(pkg);
+            return done(true, 'monkey');
+          }
+          const why = (first || second || String((err2 || err || {}).message || '')).trim();
+          done(false, why.slice(0, 200) || 'the phone refused to start it');
+        },
+      );
+    },
+  );
+}
+
 http
   .createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cache-Control', 'no-store');
     const u = new URL(req.url, 'http://localhost');
     if (u.pathname === '/k') {
+      // The user is typing in a text field on the phone: a touch here would
+      // land on the keyboard they are aiming at, so it is dropped instead.
+      if (imeVisible) return res.end('typing');
       const k = (u.searchParams.get('key') || '').toLowerCase();
       const down = u.searchParams.get('down') === '1';
       if (k === 'jump') {
@@ -147,8 +285,37 @@ http
         else delete held[k];
         update();
       }
-    }
-    if (u.pathname === '/state') {
+    } else if (u.pathname === '/typing') {
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({ typing: imeVisible, samples: imeSamples, seen: imeSeen }));
+    } else if (u.pathname === '/apps') {
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(
+        JSON.stringify({
+          apps: APP_PACKAGES.map((pkg) => ({
+            package: pkg,
+            installed: installed ? installed.has(pkg) : null,
+          })),
+        }),
+      );
+    } else if (u.pathname === '/launch') {
+      res.setHeader('Content-Type', 'application/json');
+      const pkg = (u.searchParams.get('pkg') || '').trim();
+      if (!/^[A-Za-z0-9._]+$/.test(pkg)) {
+        return res.end(JSON.stringify({ ok: false, message: 'bad package name' }));
+      }
+      if (installed && !installed.has(pkg)) {
+        return res.end(
+          JSON.stringify({
+            ok: false,
+            installed: false,
+            message: 'This app did not install on this phone - see the run log.',
+          }),
+        );
+      }
+      startApp(pkg, (ok, detail) => res.end(JSON.stringify({ ok, installed: true, detail })));
+      return;
+    } else if (u.pathname === '/state') {
       // Open this in a tab if WASD stops working: it says what was sent and why.
       res.setHeader('Content-Type', 'application/json');
       res.end(
@@ -159,6 +326,10 @@ http
           jump: jumpPoints(),
           held: Object.keys(held),
           touching,
+          typing: imeVisible,
+          imeSamples,
+          imeSeen,
+          installed: installed ? [...installed] : null,
           lastCommand,
           lastError,
         }),
@@ -167,4 +338,4 @@ http
     }
     res.end('ok');
   })
-  .listen(8001, () => console.log('keyd listening on 8001'));
+  .listen(8001, '0.0.0.0', () => console.log('keyd listening on 8001'));

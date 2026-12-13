@@ -762,7 +762,7 @@ jobs:
           quick_tunnel() {   # $1 = local port, $2 = log file -> prints the URL
             : > "$2"
             for attempt in 1 2 3; do
-              ./cloudflared tunnel --protocol http2 --url "http://localhost:$1" \
+              ./cloudflared tunnel --protocol http2 --url "http://127.0.0.1:$1" \
                 --no-autoupdate > "$2" 2>&1 &
               CF_PID=$!
               for _ in 1 2 3 4 5 6 7 8; do
@@ -784,7 +784,7 @@ jobs:
             SLOT=$(( $1 - 7999 ))
             ssh -i "$HOME/.ssh/wavey_tunnel" -o StrictHostKeyChecking=no \
               -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ServerAliveInterval=30 \
-              -R "$SLOT:localhost:$1" srv.us > "$2" 2>&1 &
+              -R "$SLOT:127.0.0.1:$1" srv.us > "$2" 2>&1 &
             SSHPID=$!
             for _ in 1 2 3 4 5 6 7 8 9; do
               sleep 5
@@ -797,7 +797,7 @@ jobs:
             # Fallback 2: pinggy.io -- free SSH tunnel over port 443.
             ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
               -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
-              -p 443 -R0:localhost:"$1" a.pinggy.io > "$2" 2>&1 &
+              -p 443 -R0:127.0.0.1:"$1" a.pinggy.io > "$2" 2>&1 &
             SSHPID=$!
             for _ in 1 2 3 4 5 6 7 8 9; do
               sleep 5
