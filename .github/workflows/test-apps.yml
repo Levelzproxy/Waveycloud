@@ -54,7 +54,7 @@ jobs:
             /tmp/dl/bin/python scripts/fetch.py "$URL" "$DEST" 2>&1 || true
             size=$(stat -c%s "$DEST" 2>/dev/null || echo 0)
             echo "$ID size=$size"
-            if [ "$size" -lt "$MIN" ]; then echo "DOWNLOAD FAILED $ID"; return; fi
+            if [ "$size" -lt "$MIN" ]; then echo "DOWNLOAD FAILED $ID"; return 1; fi
             if unzip -l "$DEST" 2>/dev/null | grep -q 'AndroidManifest.xml'; then
               adb -s localhost:5555 install -r -g "$DEST" && echo "INSTALLED $ID direct"
               rm -f "$DEST"; return
@@ -84,8 +84,21 @@ jobs:
             done
             rm -rf /tmp/apps/$ID
           }
-          fetch_one blockblast com.block.juggle 100000000 "https://d.apkpure.com/b/XAPK/com.block.juggle?version=latest"
-          fetch_one brawlstars com.supercell.brawlstars 500000000 "https://d.apkpure.com/b/XAPK/com.supercell.brawlstars?version=latest"
+          for u in \
+            "https://d.apkpure.com/b/XAPK/com.block.juggle?version=latest" \
+            "https://d.apkpure.net/b/XAPK/com.block.juggle?version=latest" \
+            "https://d.apkpure.com/b/XAPK/com.block.juggle?versionCode=11180&nc=arm64-v8a&sv=25" \
+            "https://pool.apk.aptoide.com/superpocket/com-block-juggle-11090-77733937-a9dea8cd18eaa642696ffafe6466902d.apk"; do
+            fetch_one blockblast com.block.juggle 100000000 "$u" && break
+            rm -f /tmp/apps/blockblast.xapk
+          done
+          for u in \
+            "https://d.apkpure.com/b/XAPK/com.supercell.brawlstars?version=latest" \
+            "https://d.apkpure.net/b/XAPK/com.supercell.brawlstars?version=latest" \
+            "https://d.apkpure.com/b/XAPK/com.supercell.brawlstars?versionCode=70888&nc=arm64-v8a&sv=32"; do
+            fetch_one brawlstars com.supercell.brawlstars 500000000 "$u" && break
+            rm -f /tmp/apps/brawlstars.xapk
+          done
 
       - name: launch
         run: |
