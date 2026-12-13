@@ -12,9 +12,9 @@
 //
 // window.__KEYURL / __DEVW / __DEVH are prepended by the workflow.
 (function () {
-  // Falls back to the page's own origin when __KEYURL is empty (proxy setup),
-  // so the typing/k bridge still resolves even without a separate key tunnel.
-  var base = window.__KEYURL || window.location.origin || '';
+  // Relative (empty) when __KEYURL is unset: same-origin fetches work even if
+  // window.location.origin is unusable, and both bridge and stream now share one port.
+  var base = window.__KEYURL || '';
 
   // ---- 0. never touch the game while a text field is being typed into -----
   // Typing in Roblox's chat puts a keyboard on the phone's screen, and every
@@ -32,8 +32,7 @@
   // Movement keys never set this, so walking never pauses itself.
   var typedAt = 0;
   var TYPING_HOLD = 1500;
-  if (base) {
-    setInterval(function () {
+  setInterval(function () {
       fetch(base + '/typing', { cache: 'no-store' })
         .then(function (r) {
           return r.text().then(function (t) { try { return JSON.parse(t); } catch (e) { return null; } });
@@ -45,7 +44,6 @@
         })
         .catch(function () {});
     }, 400);
-  }
 
   // ---- 1. auto-open the stream -------------------------------------------
   var opened = false;
@@ -79,7 +77,6 @@
   var held = Object.create(null);
 
   function send(k, down) {
-    if (!base) return;
     try {
       fetch(base + '/k?key=' + k + '&down=' + (down ? 1 : 0), {
         mode: 'no-cors',
@@ -284,7 +281,6 @@
       return;
     }
     // No stream on this page (yet): let the phone-side bridge tap for us.
-    if (!base) return;
     jumpBridge = true;
     send('jump', 1);
     jumpPulse = setInterval(function () {
