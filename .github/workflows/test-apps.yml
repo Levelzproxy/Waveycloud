@@ -113,6 +113,8 @@ jobs:
           adb -s localhost:5555 shell pm list packages | grep -E 'block\.juggle|brawlstars' || true
           for pkg in com.block.juggle com.supercell.brawlstars; do
             if ! adb -s localhost:5555 shell pm list packages | grep -q "$pkg"; then echo "SKIP $pkg not installed"; continue; fi
+            echo "=== package info for $pkg ==="
+            adb -s localhost:5555 shell "pm dump $pkg | grep -iE 'primaryCpuAbi|nativeLibraryDir|versionName'" || true
             echo "=== activities for $pkg ==="
             adb -s localhost:5555 shell "pm dump $pkg | grep -A3 -i 'android.intent.action.MAIN'" || true
             adb -s localhost:5555 shell "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $pkg" || true
