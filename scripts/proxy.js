@@ -14,10 +14,17 @@ const net = require('net');
 
 const KEYD_PORT = 8001;
 const WSSCRCPY_PORT = 8002;
+const AUDIO_PORT = 8003;
 
 function isBridgePath(pathname) {
   return pathname === '/k' || pathname === '/typing' || pathname === '/apps' ||
     pathname === '/launch' || pathname === '/state' || pathname === '/health' || pathname === '/end';
+}
+
+// The phone's sound rides the same tunnel as the picture: the page asks this
+// origin for /audio.mp3, and this proxy hands the request to the audio server.
+function isAudioPath(pathname) {
+  return pathname === '/audio.mp3' || pathname === '/audio' || pathname === '/audio/health';
 }
 
 function proxyHttp(req, res, port) {
@@ -54,7 +61,8 @@ const server = http.createServer((req, res) => {
     res.setHeader('content-type', 'application/json; charset=utf-8');
     return res.end(JSON.stringify({ ok: true, proxy: true }));
   }
-  proxyHttp(req, res, isBridgePath(pathname) ? KEYD_PORT : WSSCRCPY_PORT);
+  const port = isBridgePath(pathname) ? KEYD_PORT : (isAudioPath(pathname) ? AUDIO_PORT : WSSCRCPY_PORT);
+  proxyHttp(req, res, port);
 });
 server.on('upgrade', (req, socket, head) => proxyUpgrade(req, socket, head, WSSCRCPY_PORT));
 server.listen(8000, '0.0.0.0', () => console.log('proxy listening on 8000 (bridge + stream)'));

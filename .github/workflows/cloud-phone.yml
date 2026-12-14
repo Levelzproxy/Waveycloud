@@ -288,6 +288,10 @@ jobs:
             adb -s localhost:5555 shell settings put global "$k" 0 || true
           done
           adb -s localhost:5555 shell svc power stayon true || true
+          # Media volume at maximum: the sound is captured from the phone's own
+          # output, so a phone left at 5/15 arrives quiet (the same trap the
+          # redroid WebRTC work hit).
+          adb -s localhost:5555 shell media volume --stream 3 --set 15 >/dev/null 2>&1 || true
           # Latch buffers without waiting for vsync: shaves a frame of latency
           # and stops SurfaceFlinger from pacing the encoder to the panel.
           adb -s localhost:5555 shell setprop debug.sf.latch_unsignaled 1 || true
@@ -500,7 +504,7 @@ jobs:
         run: |
           # Fail early and loudly if the uploaded files are missing, instead of
           # producing a page with no phone behind it.
-          for f in scripts/apps.json scripts/keyd.js scripts/keys.js scripts/launcher.js scripts/proxy.js; do
+          for f in scripts/apps.json scripts/keyd.js scripts/keys.js scripts/launcher.js scripts/proxy.js scripts/audio.js scripts/sound.js; do
             if [ ! -f "$f" ]; then
               echo "MISSING FILE: $f"
               echo "Upload the changed files from download/ (see download/README.txt) and re-run."
@@ -772,7 +776,9 @@ jobs:
           cp scripts/keys.js /tmp/keys.body.js
           cp scripts/launcher.js /tmp/launcher.js
           cp scripts/proxy.js /tmp/proxy.js
-          # ws-scrcpy on 8002, keyd on 8001, proxy on 8000 - one tunnel covers both.
+          cp scripts/audio.js /tmp/audio.js
+          # ws-scrcpy on 8002, keyd on 8001, the sound on 8003, proxy on 8000 -
+          # one tunnel covers all of them.
           printf 'server:\n  - secure: false\n    port: 8002\n' > /tmp/ws-config.yml
 
           set -x
@@ -781,6 +787,29 @@ jobs:
           ( while true; do ( cd client/dist && WS_SCRCPY_CONFIG=/tmp/ws-config.yml node index.js ); echo "ws-scrcpy exited ($?), restarting"; sleep 2; done ) > /tmp/ws.log 2>&1 &
           ( while true; do DEV_W="${DEV_W:-640}" DEV_H="${DEV_H:-360}" JUMP_X="$JUMP_X" JUMP_Y="$JUMP_Y" APP_PACKAGES="$APP_PACKAGES" node /tmp/keyd.js; echo "keyd exited ($?), restarting"; sleep 2; done ) > /tmp/keyd.log 2>&1 &
           ( while true; do node /tmp/proxy.js; echo "proxy exited ($?), restarting"; sleep 2; done ) > /tmp/proxy.log 2>&1 &
+
+          # --- sound ------------------------------------------------------
+          # ws-scrcpy sends video only (its maintainer says so: "There is no
+          # audio support in ws-scrcpy"). Sound comes from a second, separate
+          # path instead: scrcpy on the runner captures the phone's audio output
+          # through redroid's r_submix HAL, ffmpeg turns it into MP3, and
+          # scripts/audio.js serves that MP3 on port 8003. The page plays it in
+          # an <audio> tag from the same link as the picture. This whole block
+          # is optional: if scrcpy cannot be installed or the phone sends no
+          # audio, the stream still works and only the sound is missing.
+          if ! command -v scrcpy >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq || true
+            sudo apt-get install -y -qq scrcpy ffmpeg || true
+          fi
+          if command -v scrcpy >/dev/null 2>&1; then
+            echo "AUDIO: scrcpy $(scrcpy --version 2>/dev/null | head -n1 | tr -d '\r') and ffmpeg ready"
+            # Android 11 only captures audio while the screen is unlocked.
+            adb -s localhost:5555 shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+            adb -s localhost:5555 shell wm dismiss-keyguard >/dev/null 2>&1 || true
+            ( while true; do AUDIO_PORT=8003 ADB_SERIAL=localhost:5555 node /tmp/audio.js; echo "audio exited ($?), restarting"; sleep 3; done ) > /tmp/audio.log 2>&1 &
+          else
+            echo "AUDIO OFF: scrcpy could not be installed - the phone will have no sound"
+          fi
           sleep 4
           # Fail loudly here instead of handing the visitor a broken phone.
           for i in 1 2 3 4 5; do
@@ -796,6 +825,25 @@ jobs:
             echo "BRIDGE FAILED: proxy or keyd is not responding on 8000 - see /tmp/proxy.log and /tmp/keyd.log above"
             echo "--- proxy.log ---"; tail -n 20 /tmp/proxy.log || true
             echo "--- keyd.log ---"; tail -n 20 /tmp/keyd.log || true
+          fi
+
+          # Does the phone really send sound? Ask for the stream and count the
+          # bytes. A silent phone is then visible in the log instead of being
+          # discovered by the visitor.
+          if curl -fsS http://127.0.0.1:8003/health >/dev/null 2>&1; then
+            PROBE=/tmp/audio-probe.mp3
+            : > "$PROBE"
+            curl -fsS --max-time 25 http://127.0.0.1:8003/audio.mp3 >> "$PROBE" 2>/dev/null || true
+            PSIZE=$(stat -c%s "$PROBE" 2>/dev/null || echo 0)
+            rm -f "$PROBE"
+            if [ "$PSIZE" -gt 4000 ]; then
+              echo "AUDIO: sound is flowing (${PSIZE} bytes of MP3 in 25s)"
+            else
+              echo "AUDIO: the phone sent no sound (${PSIZE} bytes) - picture only"
+              tail -n 25 /tmp/audio.log 2>/dev/null || true
+            fi
+          else
+            echo "AUDIO: the sound server is not up on 8003 - picture only"
           fi
 
           curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o cloudflared \
@@ -894,10 +942,12 @@ jobs:
           if [ -f "$PAGE" ]; then
             { echo "window.__KEYURL='$KURL'; window.__DEVW=${DEV_W:-854}; window.__DEVH=${DEV_H:-480};"; cat /tmp/keys.body.js; } > client/dist/public/keys.js
             cp /tmp/launcher.js client/dist/public/launcher.js
+            cp scripts/sound.js client/dist/public/sound.js
             printf 'window.__APPS=%s;\n' "$APPS_JSON" > client/dist/public/apps.js
             # keys.js first (it defines __KEYURL and the movement bridge), then
-            # the app list, then the selector that reads both.
-            for f in keys.js apps.js launcher.js; do
+            # the app list, then the selector that reads it, then the sound
+            # player (it only needs the page's own origin).
+            for f in keys.js apps.js launcher.js sound.js; do
               grep -q "src=\"$f\"" "$PAGE" \
                 || perl -0pi -e "s#</body>#<script src=\"$f\"></script></body>#" "$PAGE"
               grep -q "src=\"$f\"" "$PAGE" \
