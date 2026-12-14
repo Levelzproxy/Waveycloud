@@ -340,6 +340,13 @@ http
       }
       startApp(pkg, (ok, detail) => res.end(JSON.stringify({ ok, installed: true, detail })));
       return;
+    } else if (u.pathname === '/end') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true }));
+      setTimeout(() => {
+        try { exec('pkill -f "sleep 20000" || true'); } catch (e) {}
+      }, 100);
+      return;
     } else if (u.pathname === '/state') {
       // Open this in a tab if WASD stops working: it says what was sent and why.
       res.setHeader('Content-Type', 'application/json');

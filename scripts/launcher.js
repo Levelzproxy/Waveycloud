@@ -23,6 +23,7 @@
   var tiles = [];
   var wrap = null;
   var pill = null;
+  var endPill = null;
 
   var css = [
     '.wx-wrap{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;',
@@ -53,6 +54,11 @@
     'padding:5px 12px;font:inherit;font-size:12px;font-weight:600;cursor:pointer;opacity:.5}',
     '.wx-pill:hover{opacity:1}',
     '.wx-pill[hidden]{display:none}',
+    '.wx-end{position:fixed;top:8px;right:12px;z-index:2147482999;',
+    'background:rgba(12,6,26,.66);border:1px solid rgba(255,255,255,.16);color:#ffe0e6;border-radius:999px;',
+    'padding:5px 12px;font:inherit;font-size:12px;font-weight:600;cursor:pointer;opacity:.7}',
+    '.wx-end:hover{opacity:1}',
+    '.wx-end[hidden]{display:none}',
     '.wx-foot{margin:18px 0 0;color:#8d86ab;font-size:12px}',
   ].join('');
 
@@ -162,6 +168,17 @@
     refresh();
   }
 
+  function endSession() {
+    if (!endPill) return;
+    endPill.disabled = true;
+    endPill.textContent = 'Ending…';
+    fetchBridge('/end')
+      .catch(function () {})
+      .then(function () {
+        // The run is stopping; nothing more to do here.
+      });
+  }
+
   function launch(tile, app) {
     if (app.disabled) return;
     if (app.kind === 'link') {
@@ -261,6 +278,11 @@
     pill.hidden = true;
     pill.addEventListener('click', open);
     document.body.appendChild(pill);
+
+    endPill = make('button', 'wx-end', 'End session');
+    endPill.type = 'button';
+    endPill.addEventListener('click', endSession);
+    document.body.appendChild(endPill);
   }
 
   if (document.readyState === 'loading') {

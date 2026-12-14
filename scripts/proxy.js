@@ -17,7 +17,7 @@ const WSSCRCPY_PORT = 8002;
 
 function isBridgePath(pathname) {
   return pathname === '/k' || pathname === '/typing' || pathname === '/apps' ||
-    pathname === '/launch' || pathname === '/state' || pathname === '/health';
+    pathname === '/launch' || pathname === '/state' || pathname === '/health' || pathname === '/end';
 }
 
 function proxyHttp(req, res, port) {
