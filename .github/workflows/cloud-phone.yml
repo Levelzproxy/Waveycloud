@@ -894,13 +894,13 @@ jobs:
             echo "::add-mask::${HOST}"
             if [ -n "$SESSION" ] && [ -n "$CALLBACK" ]; then
               BODY=$(printf '{"id":"%s","url":"%s"}' "$SESSION" "$STREAM")
-              for i in 1 2 3 4 5 6; do
-                if curl -fsS -m 20 -X POST "$CALLBACK" -H 'content-type: application/json' --data "$BODY"; then
+              for i in 1 2 3 4 5 6 7 8; do
+                if curl -fsS -m 120 -X POST "$CALLBACK" -H 'content-type: application/json' -H 'accept: application/json' --data "$BODY"; then
                   echo "WAVEY: phone handed to the site"
                   break
                 fi
                 echo "WAVEY: callback attempt $i failed"
-                sleep 10
+                sleep $(( i * 5 ))
               done
             fi
           fi

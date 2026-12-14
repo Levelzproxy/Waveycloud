@@ -81,7 +81,12 @@ async function createSession(req, res) {
   }
 
   const id = crypto.randomBytes(16).toString('hex');
-  const record = { id, ip, status: 'queued', url: null, createdAt: now, updatedAt: now };
+  const origin = originOf(req);
+  const record = {
+    id, ip, status: 'queued', url: null, createdAt: now, updatedAt: now,
+    origin, dispatchedAt: now, dispatchAttempts: 0, runId: null, runUrl: null,
+    lastRunPollAt: 0, failMessage: null,
+  };
   sessions.set(id, record);
   saveSessions();
 
@@ -93,10 +98,33 @@ async function createSession(req, res) {
     return sendJson(res, 500, { error: 'not_configured', message: 'Add GITHUB_REPO and GITHUB_TOKEN in Render → Environment.' });
   }
 
+  const ok = await dispatchWorkflow(record, origin);
+  if (!ok) {
+    // dispatchWorkflow already removed? It didn't; clean up.
+    sessions.delete(id);
+    saveSessions();
+    return sendJson(res, 502, { error: 'dispatch_failed', message: 'Could not start the GitHub Actions run. Try again.' });
+  }
+
+  console.log(`session ${id}: dispatched ${repo}/${process.env.WORKFLOW || 'cloud-phone.yml'} (run ${record.runId || 'unknown'})`);
+  return sendJson(res, 200, publicSession(record, now));
+}
+
+async function readSession(res, id) {
+  if (!id || !/^[a-z0-9]{8,64}$/i.test(id)) return sendJson(res, 400, { error: 'bad_id' });
+  const row = sessions.get(id);
+  if (!row) return sendJson(res, 404, { error: 'not_found' });
+  const now = Math.floor(Date.now() / 1000);
+  await reconcileRun(row, now);
+  return sendJson(res, 200, publicSession(row, now));
+}
+
+async function dispatchWorkflow(record, origin) {
+  const repo = process.env.GITHUB_REPO;
+  const token = process.env.GITHUB_TOKEN;
+  if (!repo || !token) return false;
   const api = process.env.GITHUB_API_BASE || 'https://api.github.com';
   const workflow = process.env.WORKFLOW || 'cloud-phone.yml';
-  const origin = originOf(req);
-
   let dispatch;
   try {
     dispatch = await fetch(`${api}/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`, {
@@ -106,49 +134,88 @@ async function createSession(req, res) {
         accept: 'application/vnd.github+json',
         'content-type': 'application/json',
         'user-agent': 'wavey-cloud',
+        'x-github-api-version': '2026-03-10',
       },
       body: JSON.stringify({
         ref: process.env.GITHUB_REF || 'main',
         inputs: {
-          session: id,
-          callback: `${origin}/api/hook`,
-          // Optional per-phone tuning, set in Render → Environment. Unset means
-          // the workflow's own defaults (640x360, 60Hz, Roblox's own cap).
-          // PHONE_FPS=120 asks the phone for 120Hz and lifts Roblox's 60 cap;
-          // PHONE_RESOLUTION=480x270 is the big frame-rate lever.
+          session: record.id,
+          callback: `${origin || record.origin}/api/hook`,
           ...(process.env.PHONE_FPS ? { fps: String(process.env.PHONE_FPS) } : {}),
           ...(process.env.PHONE_RESOLUTION ? { resolution: String(process.env.PHONE_RESOLUTION) } : {}),
         },
       }),
     });
   } catch (error) {
-    sessions.delete(id);
-    saveSessions();
-    return sendJson(res, 502, { error: 'dispatch_failed', detail: 'Could not reach GitHub: ' + String(error.message || error) });
+    console.error('dispatch error', error);
+    return false;
   }
-
   if (!dispatch.ok) {
     const detail = (await dispatch.text().catch(() => '')).slice(0, 300);
     console.error('dispatch failed', dispatch.status, detail);
-    sessions.delete(id);
-    saveSessions();
-    return sendJson(res, 502, {
-      error: 'dispatch_failed',
-      status: dispatch.status,
-      detail,
-      message: dispatchHint(dispatch.status),
-    });
+    return false;
   }
-
-  console.log(`session ${id}: dispatched ${repo}/${workflow}`);
-  return sendJson(res, 200, publicSession(record, now));
+  let body = null;
+  try { body = await dispatch.json(); } catch {}
+  record.runId = body && body.workflow_run_id ? String(body.workflow_run_id) : record.runId;
+  record.runUrl = (body && (body.run_url || body.html_url)) || record.runUrl;
+  record.dispatchedAt = Math.floor(Date.now() / 1000);
+  record.dispatchAttempts = (record.dispatchAttempts || 0) + 1;
+  record.updatedAt = record.dispatchedAt;
+  saveSessions();
+  return true;
 }
 
-function readSession(res, id) {
-  if (!id || !/^[a-z0-9]{8,64}$/i.test(id)) return sendJson(res, 400, { error: 'bad_id' });
-  const row = sessions.get(id);
-  if (!row) return sendJson(res, 404, { error: 'not_found' });
-  return sendJson(res, 200, publicSession(row, Math.floor(Date.now() / 1000)));
+async function reconcileRun(row, now) {
+  if (row.status !== 'queued') return;
+  const repo = process.env.GITHUB_REPO;
+  const token = process.env.GITHUB_TOKEN;
+  if (!repo || !token) return;
+  if (!row.lastRunPollAt) row.lastRunPollAt = 0;
+
+  const api = process.env.GITHUB_API_BASE || 'https://api.github.com';
+
+  if (row.runId && now - row.lastRunPollAt >= 10) {
+    row.lastRunPollAt = now;
+    try {
+      const res = await fetch(`${api}/repos/${repo}/actions/runs/${row.runId}`, {
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/vnd.github+json',
+          'user-agent': 'wavey-cloud',
+          'x-github-api-version': '2026-03-10',
+        },
+      });
+      if (res.ok) {
+        const run = await res.json();
+        if (run.status === 'completed') {
+          if (run.conclusion && run.conclusion !== 'success') {
+            row.status = 'failed';
+            row.failMessage = 'That phone failed to start (' + run.conclusion + '). Try again.';
+            row.updatedAt = now;
+            saveSessions();
+            return;
+          }
+          if (!row.url && now - row.dispatchedAt > 120) {
+            row.status = 'failed';
+            row.failMessage = 'Phone started but did not report its link. Try again.';
+            row.updatedAt = now;
+            saveSessions();
+          }
+          return;
+        }
+        return;
+      }
+      // run not found: fall through to possible re-dispatch
+    } catch (e) {
+      return;
+    }
+  }
+
+  // Re-dispatch once if no run appeared.
+  if ((now - (row.dispatchedAt || row.createdAt)) >= 60 && (row.dispatchAttempts || 0) < 2) {
+    await dispatchWorkflow(row, row.origin);
+  }
 }
 
 // The workflow posts here once its tunnel is up.
@@ -167,7 +234,7 @@ async function registerPhone(req, res) {
 
   const row = sessions.get(id);
   if (!row) return sendJson(res, 404, { error: 'not_found' });
-  if (row.status === 'queued') {
+  if (row.status === 'queued' || row.status === 'failed') {
     row.status = 'ready';
     row.url = url;
     row.updatedAt = Math.floor(Date.now() / 1000);
@@ -200,6 +267,7 @@ function publicSession(row, now) {
     url: status === 'ready' ? row.url : null,
     ageSec,
     leftSec: status === 'ready' ? Math.max(0, TTL_SEC - ageSec) : null,
+    message: row.failMessage || null,
   };
 }
 

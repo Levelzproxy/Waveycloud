@@ -294,6 +294,7 @@
         .then(function (data) {
           if (data.status === 'ready' && data.url) return ready(data);
           if (data.status === 'expired') return fail('That session expired. Start a new one.');
+          if (data.status === 'failed') return fail(data.message || 'That phone failed to start. Try again.');
           if ((Date.now() - startedAt) / 1000 > 1500) {
             return fail('That phone never finished starting. Try again — it is usually faster the second time.');
           }
