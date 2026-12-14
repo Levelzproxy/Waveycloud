@@ -40,9 +40,9 @@ on:
       resolution:
         description: "Screen: 640x360 (default, best fps you can still read), 480x270 (chase 60fps), 854x480 (sharp, slower), 1280x720 (slideshow)"
         required: false
-        default: "640x360"
+        default: "480x270"
       fps:
-        description: "Panel + Roblox frame cap: 60 (default), 90, 120. Honest note: 4 CPU cores with no GPU draw Roblox far below this, so asking for 120 changes the ceiling, not the frame rate - read RENDER FPS in the log to see what the game really runs at."
+        description: "Panel + Roblox frame cap: 60 (default), 90, 120. Honest note: the free runner has 4 CPU cores and no GPU, so it draws Roblox far below this. Asking for 120 changes the ceiling, not the frame rate - read RENDER FPS in the log to see what the game really runs at."
         required: false
         default: "30"
       jump_position:
@@ -106,15 +106,16 @@ jobs:
           sudo service docker start || true
           docker info >/dev/null
 
-          # Newest Android that redroid still gives a display for: 15. The 16
-          # line boots and answers adb but has no framebuffer, so scrcpy shows
-          # nothing there.
+          # Android 11 is the lightest redroid image that still boots a display:
+          # redroid 11 ships real SwiftShader EGL libs, while 12+ emulates GLES
+          # through ANGLE (an extra translation layer on a software renderer).
+          # 11 also leaves more CPU for the game. 15 is the newest option.
           #
           # This runner is arm64, so redroid runs Android natively: no
           # translator is needed and arm64-only games (Brawl Stars, Block Blast)
           # launch instead of crashing in their protection layers.
           ANDROID="${{ github.event.inputs.android }}"
-          ANDROID="${ANDROID:-15}"
+          ANDROID="${ANDROID:-11}"
           case "$ANDROID" in
             11) IMG="redroid/redroid:11.0.0-latest" ;;
             12) IMG="redroid/redroid:12.0.0-latest" ;;
@@ -133,10 +134,10 @@ jobs:
           # Pixels are the cheapest performance lever there is on a software
           # renderer: cost is close to linear in shaded area.
           RES="${{ github.event.inputs.resolution }}"
-          RES="${RES:-640x360}"
+          RES="${RES:-480x270}"
           W="${RES%x*}"; H="${RES#*x}"
           case "$W$H" in
-            ''|*[!0-9]*) W=640; H=360; RES=640x360 ;;
+            ''|*[!0-9]*) W=480; H=270; RES=480x270 ;;
           esac
           echo "screen: ${W}x${H}"
           echo "DEV_W=$W" >> "$GITHUB_ENV"
@@ -146,8 +147,8 @@ jobs:
           # hands out frames at the display's refresh rate, so a 30Hz panel means
           # 30fps no matter what the encoder is asked for. redroid defaults to
           # 30Hz in software mode (and 15Hz with no GPU at all), which is why
-          # every run sat on exactly 30. 1..120 is accepted; the runner is 4
-          # vCPU, so 60 is the honest ceiling and the default.
+          # every run sat on exactly 30. 1..120 is accepted; the free runner is
+          # 4 vCPU, so 60 is the honest ceiling there and the default.
           FPS="${{ github.event.inputs.fps }}"
           FPS="${FPS:-60}"
           case "$FPS" in
@@ -164,9 +165,14 @@ jobs:
           # and every input lands a second late. 14 lands around 5.7 Mbps at
           # 854x480/60 -- sharp enough to read, and small enough that the queue
           # stays empty.
-          VIDEO_BITRATE=$(( W * H * 20 ))
-          if [ "$VIDEO_BITRATE" -lt 3000000 ]; then VIDEO_BITRATE=3000000; fi
-          if [ "$VIDEO_BITRATE" -gt 12000000 ]; then VIDEO_BITRATE=12000000; fi
+          # Software rendering is the common case on free runners (no GPU), and
+          # the H.264 encoder shares the runner's cores with the renderer. Keep the
+          # bitrate low enough that encoding never starves the game: ~12 bits
+          # per pixel per second, 2-6 Mbps band. GPU runs (rare, paid runners)
+          # could take more, but this keeps the free path playable.
+          VIDEO_BITRATE=$(( W * H * 12 ))
+          if [ "$VIDEO_BITRATE" -lt 2000000 ]; then VIDEO_BITRATE=2000000; fi
+          if [ "$VIDEO_BITRATE" -gt 6000000 ]; then VIDEO_BITRATE=6000000; fi
           echo "bitrate: $(( VIDEO_BITRATE / 1000000 )) Mbps"
           echo "VIDEO_BITRATE=$VIDEO_BITRATE" >> "$GITHUB_ENV"
 
@@ -194,8 +200,8 @@ jobs:
           # still has a chance of a playable frame rate. 854x480 costs 1.8x the
           # pixels (1.8x the frame time), 480x270 costs 0.56x - that is the one
           # to pick when the goal is 60fps instead of sharpness.
-          # All four cores go to the container: the H.264 encoder and
-          # tunnel share them, but starving the renderer costs more than it saves.
+          # Every core goes to the container: the H.264 encoder and the tunnel
+          # share them, but starving the renderer costs more than it saves.
           # The nav bar is not a setting here: redroid's own device overlay
           # compiles config_showNavigationBar=true, and only qemu.hw.mainkeys can
           # override it. That is a plain system property, so it has to be in a
@@ -226,8 +232,26 @@ jobs:
             GPU_MODE=guest
             echo "GPU: no render node - using software guest renderer"
           fi
+          # Use every core and as much RAM as the runner really has, instead of
+          # a hardcoded "4" / "12g". On the free GitHub runner that is the same
+          # 4 cores and the same 12g, so nothing changes there. A larger paid
+          # runner (8 or 16 cores) or a self-hosted GPU host now hands the extra
+          # cores to the phone: SwiftShader, the H.264 encoder and Android's own
+          # services all scale across them. Log the numbers, so a log shows what
+          # the phone actually got.
+          CORES=$(nproc 2>/dev/null || echo 4)
+          case "$CORES" in ''|*[!0-9]*|0) CORES=4 ;; esac
+          RAM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 16000)
+          case "$RAM_MB" in ''|*[!0-9]*) RAM_MB=16000 ;; esac
+          # Leave 2 GB on the host for the encoder, adb and the tunnel, and cap at
+          # 12g because Roblox on a phone does not use more than that.
+          MEM_GB=$(( (RAM_MB - 2048) / 1024 ))
+          if [ "$MEM_GB" -lt 4 ]; then MEM_GB=4; fi
+          if [ "$MEM_GB" -gt 12 ]; then MEM_GB=12; fi
+          echo "CPU: $CORES cores, ${RAM_MB} MB RAM - container gets $CORES cores and ${MEM_GB}g"
+          echo "RUNNER_CORES=$CORES" >> "$GITHUB_ENV"
           docker run -d --privileged --name redroid \
-            --memory 12g --cpus 4 \
+            --memory ${MEM_GB}g --cpus "$CORES" \
             -v "$HOME/data:/data" \
             -p 127.0.0.1:5555:5555 \
             ${GPU_MOUNT[@]+"${GPU_MOUNT[@]}"} \
@@ -239,7 +263,14 @@ jobs:
             androidboot.redroid_fps=$FPS \
             androidboot.redroid_gpu_mode=$GPU_MODE \
             androidboot.redroid_vm_heap=512m \
-            androidboot.use_memfd=1
+            androidboot.use_memfd=1 \
+            androidboot.redroid_omx=0 \
+            ro.config.low_ram=true \
+            debug.sf.nobootanimation=1 \
+            ro.logd.kernel=0 \
+            ro.logd.auditd=0 \
+            debug.hwui.renderer=opengl \
+            ro.surface_flinger.max_frame_buffer_acquired_buffers=2
           sleep 5
           docker logs redroid | tail -n 30 || true
           for i in $(seq 1 60); do
@@ -273,6 +304,14 @@ jobs:
           # CPU renderer that is pure cost, so kill blurs and transparency.
           adb -s localhost:5555 shell settings put global disable_window_blurs 1 || true
           adb -s localhost:5555 shell settings put secure reduce_transparency 1 || true
+          # Trim background services that a cloud phone never needs: Bluetooth
+          # crash-loops on redroid 13/14 and wastes CPU, printspooler and the
+          # live wallpaper service are pure overhead. Disabling is best-effort.
+          for p in com.android.bluetooth com.android.printspooler com.android.dreams.basic com.android.wallpaperbackup com.android.wallpapercropper; do
+            adb -s localhost:5555 shell pm disable-user --user 0 "$p" >/dev/null 2>&1 || true
+          done
+          # Limit how many apps can stay alive in the background.
+          adb -s localhost:5555 shell settings put global background_process_limit 4 >/dev/null 2>&1 || true
           # The strip of buttons on the left of the phone screen is Android's
           # own navigation bar (back triangle, home circle, recents square),
           # not the stream page: it covers the edge where Roblox draws its menu
@@ -505,6 +544,14 @@ jobs:
           if adb -s localhost:5555 shell pm list packages 2>/dev/null | grep -qi 'package:com.roblox.client'; then
             echo "ROBLOX INSTALLED OK"
 
+            # --- AOT-compile Roblox so the render thread never JITs ----------
+            # A fresh install runs interpreted/JIT for the first sessions, which
+            # burns CPU on the render thread. Full AOT (speed) compiles every
+            # method up front. It takes a few minutes once and persists in /data.
+            adb -s localhost:5555 shell cmd package compile -m speed -f com.roblox.client >/dev/null 2>&1 \
+              && echo "ROBLOX AOT: compiled (speed)" \
+              || echo "ROBLOX AOT: skipped (device not ready or compile failed)"
+
             # --- force Roblox's cheapest graphics preset --------------------
             # Without a GPU the renderer is the whole bottleneck. These are all
             # on Roblox's own local-config allowlist (the mechanism they added
@@ -592,7 +639,7 @@ jobs:
             adb -s localhost:5555 shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
 
             # Frame-time jitter is mostly scheduling: an app's render threads,
-            # the H.264 encoder and Android's own services share 4 vCPUs. The
+            # the H.264 encoder and Android's own services share the cores. The
             # game starts later now (the visitor picks it in the page), so the
             # threads are lifted by the key bridge at the moment it launches an
             # app instead of here, where nothing would be running to lift.
@@ -668,7 +715,7 @@ jobs:
           export FPS="${FPS:-60}"
           export VIDEO_BITRATE="${VIDEO_BITRATE:-2000000}"
           for f in MsePlayer WebCodecsPlayer; do
-            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 1, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
+            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 2, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
               "client/src/app/player/$f.ts"
           done
           if grep -q "bitrate: $VIDEO_BITRATE" client/src/app/player/MsePlayer.ts \

@@ -42,7 +42,7 @@ on:
         required: false
         default: "854x480"
       fps:
-        description: "Panel + Roblox frame cap: 60 (default), 90, 120. Honest note: 4 CPU cores with no GPU draw Roblox far below this, so asking for 120 changes the ceiling, not the frame rate - read RENDER FPS in the log to see what the game really runs at."
+        description: "Panel + Roblox frame cap: 60 (default), 90, 120. Honest note: the free runner has 4 CPU cores and no GPU, so it draws Roblox far below this. Asking for 120 changes the ceiling, not the frame rate - read RENDER FPS in the log to see what the game really runs at."
         required: false
         default: "60"
       jump_position:
@@ -146,8 +146,8 @@ jobs:
           # hands out frames at the display's refresh rate, so a 30Hz panel means
           # 30fps no matter what the encoder is asked for. redroid defaults to
           # 30Hz in software mode (and 15Hz with no GPU at all), which is why
-          # every run sat on exactly 30. 1..120 is accepted; the runner is 4
-          # vCPU, so 60 is the honest ceiling and the default.
+          # every run sat on exactly 30. 1..120 is accepted; the free runner is
+          # 4 vCPU, so 60 is the honest ceiling there and the default.
           FPS="${{ github.event.inputs.fps }}"
           FPS="${FPS:-60}"
           case "$FPS" in
@@ -194,8 +194,8 @@ jobs:
           # still has a chance of a playable frame rate. 854x480 costs 1.8x the
           # pixels (1.8x the frame time), 480x270 costs 0.56x - that is the one
           # to pick when the goal is 60fps instead of sharpness.
-          # All four cores go to the container: the H.264 encoder and
-          # tunnel share them, but starving the renderer costs more than it saves.
+          # Every core goes to the container: the H.264 encoder and the tunnel
+          # share them, but starving the renderer costs more than it saves.
           # The nav bar is not a setting here: redroid's own device overlay
           # compiles config_showNavigationBar=true, and only qemu.hw.mainkeys can
           # override it. That is a plain system property, so it has to be in a
@@ -226,8 +226,21 @@ jobs:
             GPU_MODE=guest
             echo "GPU: no render node - using software guest renderer"
           fi
+          # Use every core and as much RAM as the host really has, instead of a
+          # hardcoded "4" / "12g". A self-hosted GPU box with 8 or 16 cores now
+          # hands the extra cores to the phone, and SwiftShader plus the H.264
+          # encoder scale across them. Log the numbers.
+          CORES=$(nproc 2>/dev/null || echo 4)
+          case "$CORES" in ''|*[!0-9]*|0) CORES=4 ;; esac
+          RAM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 16000)
+          case "$RAM_MB" in ''|*[!0-9]*) RAM_MB=16000 ;; esac
+          MEM_GB=$(( (RAM_MB - 2048) / 1024 ))
+          if [ "$MEM_GB" -lt 4 ]; then MEM_GB=4; fi
+          if [ "$MEM_GB" -gt 16 ]; then MEM_GB=16; fi
+          echo "CPU: $CORES cores, ${RAM_MB} MB RAM - container gets $CORES cores and ${MEM_GB}g"
+          echo "RUNNER_CORES=$CORES" >> "$GITHUB_ENV"
           docker run -d --privileged --name redroid \
-            --memory 12g --cpus 4 \
+            --memory ${MEM_GB}g --cpus "$CORES" \
             -v "$HOME/data:/data" \
             -p 127.0.0.1:5555:5555 \
             ${GPU_MOUNT[@]+"${GPU_MOUNT[@]}"} \
