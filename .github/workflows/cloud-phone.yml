@@ -8,9 +8,10 @@
 # Docker, so Android can boot as a container without KVM tricks.
 #
 # WHAT YOU GET: an Android screen in a browser tab, ~10 min after you hit Run,
-# for up to ~5 hours, with Roblox installed on it, WASD movement wired to the
-# on-screen thumbstick and spacebar wired to the jump button (Roblox ignores
-# injected key codes, so keys drive touch instead).
+# for up to ~5 hours, with Roblox installed on it, the phone's sound on the same
+# link (see scripts/audio.js), WASD movement wired to the on-screen thumbstick
+# and spacebar wired to the jump button (Roblox ignores injected key codes, so
+# keys drive touch instead).
 # The page opens the stream by itself, using the WebCodecs player (hardware
 # decode in Chrome, lowest latency), falling back to MSE if that is unavailable.
 #
