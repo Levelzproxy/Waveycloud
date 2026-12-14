@@ -167,7 +167,7 @@ async function dispatchWorkflow(record, origin) {
 }
 
 async function reconcileRun(row, now) {
-  if (row.status !== 'queued') return;
+  if (row.status !== 'queued' && row.status !== 'ready') return;
   const repo = process.env.GITHUB_REPO;
   const token = process.env.GITHUB_TOKEN;
   if (!repo || !token) return;
@@ -196,6 +196,12 @@ async function reconcileRun(row, now) {
             saveSessions();
             return;
           }
+          // The run finished (the phone is gone): end the session.
+          if (row.status === 'queued' || row.status === 'ready') {
+            row.status = 'expired';
+            row.updatedAt = now;
+            saveSessions();
+          }
           if (!row.url && now - row.dispatchedAt > 120) {
             row.status = 'failed';
             row.failMessage = 'Phone started but did not report its link. Try again.';
@@ -212,8 +218,8 @@ async function reconcileRun(row, now) {
     }
   }
 
-  // Re-dispatch once if no run appeared.
-  if ((now - (row.dispatchedAt || row.createdAt)) >= 60 && (row.dispatchAttempts || 0) < 2) {
+  // Re-dispatch once if no run appeared (only while still queued).
+  if (row.status === 'queued' && (now - (row.dispatchedAt || row.createdAt)) >= 60 && (row.dispatchAttempts || 0) < 2) {
     await dispatchWorkflow(row, row.origin);
   }
 }

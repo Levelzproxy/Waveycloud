@@ -282,16 +282,26 @@
   }
   function stopTicker() { if (ticker) { clearInterval(ticker); ticker = null; } }
 
-  function boot(id) {
+  function boot(id, at) {
     stop();
-    startedAt = Date.now();
+    startedAt = at || Date.now();
     show('viewWait');
     startTicker();
     store.set({ id: id, at: startedAt });
     poll = function () {
       fetch(API + '/api/session/' + id, { cache: 'no-store' })
-        .then(function (r) { if (!r.ok) throw new Error('status ' + r.status); return r.json(); })
+        .then(function (r) {
+          if (r.status === 404) {
+            store.clear();
+            stop();
+            show('viewIdle');
+            return null;
+          }
+          if (!r.ok) throw new Error('status ' + r.status);
+          return r.json();
+        })
         .then(function (data) {
+          if (!data) return;
           if (data.status === 'ready' && data.url) return ready(data);
           if (data.status === 'expired') return fail('That session expired. Start a new one.');
           if (data.status === 'failed') return fail(data.message || 'That phone failed to start. Try again.');
@@ -398,15 +408,31 @@
     show('viewIdle');
   };
 
-  // Resume a session after a refresh.
+  // Resume a session after a refresh, but only if it is still alive.
   var saved = store.get();
   if (saved && saved.id) {
     if (saved.id.indexOf('demo') === 0) {
       demo = true;
       ready({ url: '#', leftSec: 4 * 3600 });
     } else {
-      startedAt = saved.at || Date.now();
-      boot(saved.id);
+      fetch(API + '/api/session/' + saved.id, { cache: 'no-store' })
+        .then(function (r) {
+          if (!r.ok) { store.clear(); show('viewIdle'); return null; }
+          return r.json();
+        })
+        .then(function (data) {
+          if (!data) return;
+          if (data.status === 'ready' && data.url) {
+            startedAt = saved.at || Date.now();
+            ready(data);
+          } else if (data.status === 'queued') {
+            boot(saved.id, saved.at || Date.now());
+          } else {
+            store.clear();
+            show('viewIdle');
+          }
+        })
+        .catch(function () { store.clear(); show('viewIdle'); });
     }
   }
 })();
