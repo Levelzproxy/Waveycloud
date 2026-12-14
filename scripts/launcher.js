@@ -85,7 +85,7 @@
       var state = installed ? installed[pkg] : undefined;
       if (state === false) {
         tile.disabled = true;
-        note(tile, 'Coming soon 👀');
+        note(tile, 'This app wasn\'t installed due to a glitch, please make a new session');
       } else if (state === true) {
         tile.disabled = false;
         note(tile, '');
