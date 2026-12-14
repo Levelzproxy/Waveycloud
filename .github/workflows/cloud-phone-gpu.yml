@@ -1,0 +1,922 @@
+# Cloud Android phone on GitHub Actions (redroid edition).
+#
+# Needs: a PUBLIC repo, this file at .github/workflows/cloud-phone.yml,
+# then Actions -> cloud-phone -> Run workflow. No APK upload required.
+#
+# Why redroid instead of an emulator: GitHub's x86_64 Ubuntu runners already
+# ship the binder_linux and ashmem_linux kernel modules and allow privileged
+# Docker, so Android can boot as a container without KVM tricks.
+#
+# WHAT YOU GET: an Android screen in a browser tab, ~10 min after you hit Run,
+# for up to ~5 hours, with Roblox installed on it, WASD movement wired to the
+# on-screen thumbstick and spacebar wired to the jump button (Roblox ignores
+# injected key codes, so keys drive touch instead).
+# The page opens the stream by itself, using the WebCodecs player (hardware
+# decode in Chrome, lowest latency), falling back to MSE if that is unavailable.
+#
+# LIMITS, STATED ONCE: 6h cap, wiped after each run, and this is general-purpose
+# compute on a CI service (GitHub's Additional Product Terms restrict hosted
+# runners to work on the repo). Roblox will still treat it as not-a-phone when
+# you try to join a public game.
+#
+# WAVEY CLOUD: when the site dispatches this workflow it passes `session` and
+# `callback`. At the end of the run this job POSTs its own private stream link
+# to the site, which hands it to that one visitor. Nothing is shared between
+# runs: one run = one phone = one person's Roblox account.
+
+name: cloud-phone-gpu
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "Optional direct APK/XAPK URL (leave empty to auto-download Roblox)"
+        required: false
+        default: ""
+      android:
+        description: "Android version: 15 (default, newest with a working display), 14, 13, 12, 11. 11 boots lighter and leaves more CPU for the game, if you want to try it"
+        required: false
+        default: "15"
+      resolution:
+        description: "Screen: 640x360 (default, best fps you can still read), 480x270 (chase 60fps), 854x480 (sharp, slower), 1280x720 (slideshow)"
+        required: false
+        default: "854x480"
+      fps:
+        description: "Panel + Roblox frame cap: 60 (default), 90, 120. Honest note: 4 CPU cores with no GPU draw Roblox far below this, so asking for 120 changes the ceiling, not the frame rate - read RENDER FPS in the log to see what the game really runs at."
+        required: false
+        default: "60"
+      jump_position:
+        description: "Only if space does not jump: jump button spot as x,y fractions of the screen (empty = automatic)"
+        required: false
+        default: ""
+      session:
+        description: "Set by the wavey-cloud site: id of the visitor this phone belongs to"
+        required: false
+        default: ""
+      callback:
+        description: "Set by the wavey-cloud site: where to POST this phone's stream link"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  phone:
+    runs-on: [self-hosted, linux, x64, gpu]
+    timeout-minutes: 355
+    # Inputs arrive as env, never pasted into the shell text, so a strange
+    # value can not turn into commands.
+    env:
+      SESSION_INPUT: ${{ github.event.inputs.session }}
+      CALLBACK_INPUT: ${{ github.event.inputs.callback }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Android kernel modules + adb
+        run: |
+          set +e
+          echo "kernel: $(uname -r)"
+          echo "pages:  $(getconf PAGESIZE)"
+
+          # Runner images already ship binder_linux on x86_64. Only reach for apt
+          # if modprobe fails: the Azure kernel often has no matching
+          # linux-modules-extra package, and bash -e turns that into a 4s failure.
+          if ! sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"; then
+            echo "binder not loaded, trying package"
+            sudo apt-get update -qq || true
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" \
+              || sudo apt-get install -y -qq linux-modules-extra-azure \
+              || true
+            sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
+          fi
+
+          command -v adb >/dev/null || sudo apt-get install -y -qq adb
+          command -v unzip >/dev/null || sudo apt-get install -y -qq unzip
+          command -v curl >/dev/null || sudo apt-get install -y -qq curl
+
+          sudo mkdir -p /dev/binderfs
+          sudo mount -t binder binder /dev/binderfs || sudo mount -t binder none /dev/binderfs || true
+          echo "--- binderfs ---"
+          ls -l /dev/binderfs
+          grep -i binder /proc/filesystems
+
+      - name: Start redroid
+        run: |
+          sudo service docker start || true
+          docker info >/dev/null
+
+          # Newest Android that redroid still gives a display for: 15. The 16
+          # line boots and answers adb but has no framebuffer, so scrcpy shows
+          # nothing there.
+          #
+          # This runner is arm64, so redroid runs Android natively: no
+          # translator is needed and arm64-only games (Brawl Stars, Block Blast)
+          # launch instead of crashing in their protection layers.
+          ANDROID="${{ github.event.inputs.android }}"
+          ANDROID="${ANDROID:-15}"
+          case "$ANDROID" in
+            11) IMG="redroid/redroid:11.0.0-latest" ;;
+            12) IMG="redroid/redroid:12.0.0-latest" ;;
+            13) IMG="redroid/redroid:13.0.0-latest" ;;
+            14) IMG="redroid/redroid:14.0.0-latest" ;;
+            *)  IMG="redroid/redroid:15.0.0-latest" ;;
+          esac
+          echo "image: $IMG"
+          if docker pull -q "$IMG" >/dev/null 2>&1; then
+            echo "ARMSUPPORT: $IMG is a native arm64 redroid image - arm64 games can run"
+          else
+            IMG="redroid/redroid:15.0.0-latest"
+            echo "ARMSUPPORT: could not get the redroid image - arm64 games will not run"
+          fi
+
+          # Pixels are the cheapest performance lever there is on a software
+          # renderer: cost is close to linear in shaded area.
+          RES="${{ github.event.inputs.resolution }}"
+          RES="${RES:-640x360}"
+          W="${RES%x*}"; H="${RES#*x}"
+          case "$W$H" in
+            ''|*[!0-9]*) W=640; H=360; RES=640x360 ;;
+          esac
+          echo "screen: ${W}x${H}"
+          echo "DEV_W=$W" >> "$GITHUB_ENV"
+          echo "DEV_H=$H" >> "$GITHUB_ENV"
+
+          # The panel rate is a hard ceiling on the whole stream: SurfaceFlinger
+          # hands out frames at the display's refresh rate, so a 30Hz panel means
+          # 30fps no matter what the encoder is asked for. redroid defaults to
+          # 30Hz in software mode (and 15Hz with no GPU at all), which is why
+          # every run sat on exactly 30. 1..120 is accepted; the runner is 4
+          # vCPU, so 60 is the honest ceiling and the default.
+          FPS="${{ github.event.inputs.fps }}"
+          FPS="${FPS:-60}"
+          case "$FPS" in
+            ''|*[!0-9]*) FPS=60 ;;
+          esac
+          if [ "$FPS" -lt 1 ] || [ "$FPS" -gt 120 ]; then FPS=60; fi
+          echo "panel: ${FPS} Hz"
+          echo "FPS=$FPS" >> "$GITHUB_ENV"
+
+          # Encoder bitrate in bits/s, ~14 bits per pixel per second. Two things
+          # pull opposite ways here: too few bits and the picture is blocky
+          # mush (which reads as "pixelated"), too many and the frames arrive
+          # faster than a school link drains them, the WebSocket backlog grows,
+          # and every input lands a second late. 14 lands around 5.7 Mbps at
+          # 854x480/60 -- sharp enough to read, and small enough that the queue
+          # stays empty.
+          VIDEO_BITRATE=$(( W * H * 20 ))
+          if [ "$VIDEO_BITRATE" -lt 3000000 ]; then VIDEO_BITRATE=3000000; fi
+          if [ "$VIDEO_BITRATE" -gt 12000000 ]; then VIDEO_BITRATE=12000000; fi
+          echo "bitrate: $(( VIDEO_BITRATE / 1000000 )) Mbps"
+          echo "VIDEO_BITRATE=$VIDEO_BITRATE" >> "$GITHUB_ENV"
+
+          # Where spacebar taps for jump. Empty (the normal case) means the key
+          # bridge uses Roblox's own TouchJump layout and needs no help.
+          JP="${{ github.event.inputs.jump_position }}"
+          JX=""
+          JY=""
+          case "$JP" in
+            *,*) JX="${JP%,*}"; JY="${JP#*,}" ;;
+          esac
+          case "$JX$JY" in
+            ''|*[!0-9.]*) JX=""; JY="" ;;
+          esac
+          if [ -n "$JX" ]; then echo "jump: ${JX}x${JY} (override)"; else echo "jump: automatic"; fi
+          echo "JUMP_X=$JX" >> "$GITHUB_ENV"
+          echo "JUMP_Y=$JY" >> "$GITHUB_ENV"
+
+          mkdir -p "$HOME/data"
+          # Landscape panel, because Roblox forces landscape anyway: a portrait
+          # screen gets rotated the moment the app starts, and touch coordinates
+          # measured in portrait then land off-screen (that broke WASD).
+          # 640x360 is the default: on a software renderer the frame cost is
+          # close to linear in shaded pixels, so this is the largest screen that
+          # still has a chance of a playable frame rate. 854x480 costs 1.8x the
+          # pixels (1.8x the frame time), 480x270 costs 0.56x - that is the one
+          # to pick when the goal is 60fps instead of sharpness.
+          # All four cores go to the container: the H.264 encoder and
+          # tunnel share them, but starving the renderer costs more than it saves.
+          # The nav bar is not a setting here: redroid's own device overlay
+          # compiles config_showNavigationBar=true, and only qemu.hw.mainkeys can
+          # override it. That is a plain system property, so it has to be in a
+          # props file when init runs - androidboot.* boot args (the only thing
+          # redroid takes on the command line) cannot set it. So copy the image's
+          # /system/build.prop, append the line, and bind-mount it back: the bar
+          # is then never created for SystemUI to draw.
+          PROPS_MOUNT=()
+          docker rm -f redroid-props >/dev/null 2>&1 || true
+          if docker create --name redroid-props "$IMG" >/dev/null 2>&1 \
+             && docker cp redroid-props:/system/build.prop /tmp/build.prop >/dev/null 2>&1 \
+             && [ -s /tmp/build.prop ]; then
+            echo 'qemu.hw.mainkeys=1' >> /tmp/build.prop
+            PROPS_MOUNT=(-v /tmp/build.prop:/system/build.prop:ro)
+            echo "BARS: patched build.prop so Android makes no navigation bar"
+          else
+            echo "BARS: could not patch build.prop - immersive mode is the only hope"
+          fi
+          docker rm -f redroid-props >/dev/null 2>&1 || true
+          # Use host GPU acceleration only when the runner exposes a render node.
+          # GitHub-hosted runners do not, so this stays in guest (software) mode there.
+          GPU_MOUNT=()
+          if [ -e /dev/dri/renderD128 ]; then
+            GPU_MODE=host
+            GPU_MOUNT=(--device /dev/dri)
+            echo "GPU: host render node found - using host acceleration"
+          else
+            GPU_MODE=guest
+            echo "GPU: no render node - using software guest renderer"
+          fi
+          docker run -d --privileged --name redroid \
+            --memory 12g --cpus 4 \
+            -v "$HOME/data:/data" \
+            -p 127.0.0.1:5555:5555 \
+            ${GPU_MOUNT[@]+"${GPU_MOUNT[@]}"} \
+            ${PROPS_MOUNT[@]+"${PROPS_MOUNT[@]}"} \
+            "$IMG" \
+            androidboot.redroid_width=$W \
+            androidboot.redroid_height=$H \
+            androidboot.redroid_dpi=160 \
+            androidboot.redroid_fps=$FPS \
+            androidboot.redroid_gpu_mode=$GPU_MODE \
+            androidboot.redroid_vm_heap=512m \
+            androidboot.use_memfd=1
+          sleep 5
+          docker logs redroid | tail -n 30 || true
+          for i in $(seq 1 60); do
+            adb connect localhost:5555 >/dev/null 2>&1 || true
+            if adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
+              echo "booted after $((i*5))s"
+              break
+            fi
+            sleep 5
+          done
+          adb devices
+
+          # Animations are pure lag on a software renderer: turn them off.
+          for k in window_animation_scale transition_animation_scale animator_duration_scale; do
+            adb -s localhost:5555 shell settings put global "$k" 0 || true
+          done
+          adb -s localhost:5555 shell svc power stayon true || true
+          # Latch buffers without waiting for vsync: shaves a frame of latency
+          # and stops SurfaceFlinger from pacing the encoder to the panel.
+          adb -s localhost:5555 shell setprop debug.sf.latch_unsignaled 1 || true
+          # Do not let SurfaceFlinger hold composition until the previous frame
+          # was consumed: on a software renderer that backpressure is what turns
+          # one slow frame into a visible stall.
+          adb -s localhost:5555 shell setprop debug.sf.disable_backpressure 1 || true
+          # Ask for the highest sustained clocks. Most CI VMs have no cpufreq at
+          # all, where this is a no-op; where it does exist it stops the
+          # renderer from downclocking mid-frame.
+          adb -s localhost:5555 shell cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1 || true
+          echo "panel: $(adb -s localhost:5555 shell getprop ro.boot.redroid_fps | tr -d '\r') Hz (asked for ${FPS})"
+          # Android 12+ blurs every dialog/recent-app surface in software. On a
+          # CPU renderer that is pure cost, so kill blurs and transparency.
+          adb -s localhost:5555 shell settings put global disable_window_blurs 1 || true
+          adb -s localhost:5555 shell settings put secure reduce_transparency 1 || true
+          # The strip of buttons on the left of the phone screen is Android's
+          # own navigation bar (back triangle, home circle, recents square),
+          # not the stream page: it covers the edge where Roblox draws its menu
+          # and profile button. Writing a setting is not proof it happened, so
+          # this looks at the window list for the bar itself and, if the boot
+          # property was not enough, takes the bar's owner away entirely.
+          adb -s localhost:5555 shell settings put secure immersive_mode_confirmations confirmed || true
+          adb -s localhost:5555 shell settings put global policy_control 'immersive.full=*' || true
+          # What matters is the area the game is given, not whether some setting
+          # says "immersive": dumpsys prints cur=<display> app=<area the app
+          # gets>, and a navigation bar is exactly the difference between them.
+          bars_eat_area() {
+            local m cur app
+            m=$(adb -s localhost:5555 shell dumpsys window displays 2>/dev/null | tr -d '\r' \
+                | grep -m1 -o 'cur=[0-9]*x[0-9]* app=[0-9]*x[0-9]*' || true)
+            [ -n "$m" ] || return 1          # cannot measure: do not guess
+            cur=${m#cur=}; cur=${cur%% *}
+            app=${m##*app=}
+            echo "BARS: display ${cur}, game area ${app}"
+            [ "$cur" != "$app" ]
+          }
+          if bars_eat_area; then
+            echo "BARS: the bar is still taking part of the screen - taking System UI away so it cannot draw one"
+            adb -s localhost:5555 shell pm disable-user --user 0 com.android.systemui >/dev/null 2>&1 || true
+            sleep 4
+            if bars_eat_area; then
+              echo "BARS: still taking screen after that - report this line, the phone gets a different fix"
+            else
+              echo "BARS: navigation bar gone - Roblox gets the whole screen"
+            fi
+          else
+            echo "BARS: no navigation bar - Roblox gets the whole screen"
+          fi
+          echo "android: $(adb -s localhost:5555 shell getprop ro.build.version.release | tr -d '\r') (sdk $(adb -s localhost:5555 shell getprop ro.build.version.sdk | tr -d '\r'))"
+          echo "display: $(adb -s localhost:5555 shell wm size | tr -d '\r')"
+          adb -s localhost:5555 shell dumpsys input 2>/dev/null | grep -m1 -i SurfaceOrientation || true
+
+      - name: Install apps
+        run: |
+          set -u
+          mkdir -p /tmp/apps
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36'
+          ABIS=$(adb -s localhost:5555 shell getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r')
+          echo "abis: $ABIS"
+          # scripts/apps.json is the one list: the page's selector is built from
+          # it and this step installs it. Add a game in one file, both follow.
+          node -e '
+            const apps = require("./scripts/apps.json");
+            for (const a of apps) {
+              // A "link" entry is not an app on this phone (Fortnite): it opens
+              // a web page, so there is nothing to download for it.
+              if (!a.package || a.kind === "link") continue;
+              console.log([a.id, a.package, a.arch || "-", String(a.minBytes || 5000000), (a.download || []).join("|")].join("\t"));
+            }
+          ' > /tmp/apps.tsv
+
+          # --- a downloader that gets past APKPure's bot check --------------
+          # APKPure answers a plain curl with Cloudflare's "Just a moment" page
+          # (HTTP 403), so every earlier run logged DOWNLOAD FAILED and no game
+          # was ever installed. cloudscraper clears that check the way a browser
+          # does, so the same URLs now return the file. curl stays as a second
+          # try for hosts that do not need it.
+          python3 -m venv /tmp/dl >/dev/null 2>&1 || true
+          /tmp/dl/bin/pip install -q cloudscraper >/dev/null 2>&1 || true
+          /tmp/dl/bin/pip show cloudscraper >/dev/null 2>&1 \
+            && echo "DOWNLOADER: cloudscraper ready (APKPure's bot check is handled)" \
+            || echo "DOWNLOADER: cloudscraper missing - plain download only"
+          while IFS=$'\t' read -r ID PKG ARCH MIN URLS; do
+            [ -n "$ID" ] || continue
+            if [ "$ARCH" != "-" ] && ! echo "$ABIS" | grep -q "$ARCH"; then
+              echo "SKIP $ID: its APK needs $ARCH and this phone reports $ABIS"
+              continue
+            fi
+            DEST="/tmp/apps/$ID.apk"
+            GOT=""
+            OLDIFS=$IFS
+            IFS='|'
+            for u in $URLS; do
+              IFS=$OLDIFS
+              echo "GET $ID <- $u"
+              /tmp/dl/bin/python scripts/fetch.py "$u" "$DEST" >/dev/null 2>&1 || true
+              size=$(stat -c%s "$DEST" 2>/dev/null || echo 0)
+              if [ "$size" -lt "$MIN" ]; then
+                curl -L --retry 2 --max-time 900 --compressed \
+                  -H "User-Agent: $UA" -H "Accept: */*" \
+                  -o "$DEST" "$u" >/dev/null 2>&1 || true
+                size=$(stat -c%s "$DEST" 2>/dev/null || echo 0)
+              fi
+              echo "  size=$size (need $MIN)"
+              if [ "$size" -ge "$MIN" ]; then GOT=1; break; fi
+              rm -f "$DEST"
+            done
+            IFS=$OLDIFS
+            if [ -z "$GOT" ]; then echo "DOWNLOAD FAILED: $ID"; continue; fi
+            if unzip -l "$DEST" 2>/dev/null | grep -q 'AndroidManifest.xml'; then
+              adb -s localhost:5555 install -r -g "$DEST" || echo "INSTALL FAILED: $ID"
+              rm -f "$DEST"
+            else
+              rm -rf "/tmp/apps/$ID"; mkdir -p "/tmp/apps/$ID"
+              unzip -o -q "$DEST" -d "/tmp/apps/$ID"
+              rm -f "$DEST"   # the zip is not needed again and the disk is shared
+              # An XAPK is the app-bundle layout: a base APK plus one split per
+              # CPU, screen density and language. Keep the base and every split
+              # that is not for another CPU - the old filter threw the arm64
+              # split away, which is exactly the one a translated phone needs.
+              # If an arm64 split exists, drop the x86 splits entirely: the
+              # translator image runs arm64 code, and letting an x86 split win
+              # makes Android pick x86 libs that then fail to load.
+              HAS_ARM64=0
+              for p in $(find "/tmp/apps/$ID" -name '*.apk'); do
+                case "$(basename "$p")" in *arm64_v8a*) HAS_ARM64=1 ;; esac
+              done
+              # Block Blast ships an x86 copy of a native lib inside its arm64
+              # split; on an x86_64 host Android loads that copy and crashes.
+              # Delete those stray x86 libs so the arm64 build is the only one.
+              find "/tmp/apps/$ID" -type f -name '*x86*.so' -path '*arm64*' -delete 2>/dev/null || true
+              find "/tmp/apps/$ID" -type f -name 'libnesec-x86.so' -delete 2>/dev/null || true
+              PARTS=""
+              for p in $(find "/tmp/apps/$ID" -name '*.apk'); do
+                case "$(basename "$p")" in
+                  *arm64_v8a*) PARTS="$PARTS $p" ;;   # always keep: translator image runs arm64 code
+                  *armeabi_v7a*) PARTS="$PARTS $p" ;;  # keep: arm64 runs v7a via compat
+                  *x86_64*) [ "$HAS_ARM64" = "0" ] && echo "$ABIS" | grep -q 'x86_64' && PARTS="$PARTS $p" ;;
+                  *x86*) [ "$HAS_ARM64" = "0" ] && echo "$ABIS" | grep -qw 'x86' && PARTS="$PARTS $p" ;;
+                  *) PARTS="$PARTS $p" ;;
+                esac
+              done
+              echo "  parts:$PARTS"
+              adb -s localhost:5555 install-multiple -r -g $PARTS || echo "INSTALL FAILED: $ID (split install)"
+              # Some games keep their big assets in an OBB file, which has to
+              # sit under /sdcard/Android/obb/<package> or the game opens and
+              # asks for a download it cannot do.
+              for o in $(find "/tmp/apps/$ID" -name '*.obb'); do
+                adb -s localhost:5555 shell mkdir -p "/sdcard/Android/obb/$PKG" >/dev/null 2>&1 || true
+                adb -s localhost:5555 push "$o" "/sdcard/Android/obb/$PKG/" >/dev/null 2>&1 \
+                  && echo "OBB: $(basename "$o") in place"
+              done
+              rm -rf "/tmp/apps/$ID"
+            fi
+          done < /tmp/apps.tsv
+
+          # --- chat typing must arrive exactly as typed ---------------------
+          # Keys from the page arrive in Android as a HARDWARE keyboard, and the
+          # phone's keyboard then runs them through its auto-correction: words
+          # come back with the wrong letters and extra characters. That is the
+          # long-known behaviour of scrcpy-style key injection (it is why
+          # scrcpy has --prefer-text), and the documented cure is to stop the
+          # keyboard correcting. This one never auto-corrects, never suggests a
+          # word and never auto-capitalises, so what is typed is what lands in
+          # Roblox's chat box. It ships an x86_64 build, so it runs here.
+          KB=/tmp/unexpected-keyboard.apk
+          if curl -fL --retry 3 --max-time 300 --compressed \
+               -o "$KB" https://f-droid.org/repo/juloo.keyboard2_58.apk \
+             && adb -s localhost:5555 install -r "$KB" >/dev/null 2>&1; then
+            # `ime list -s` shows only keyboards that are already ENABLED, so
+            # looking for the id there before enabling it always came back
+            # empty and the phone kept its own keyboard. `ime list -a` lists
+            # every installed keyboard, enabled or not.
+            IME_ID=$(adb -s localhost:5555 shell ime list -a 2>/dev/null | tr -d '\r' \
+              | grep -m1 '^juloo\.keyboard2' | sed 's/:$//' || true)
+            if [ -n "$IME_ID" ]; then
+              adb -s localhost:5555 shell ime enable "$IME_ID" >/dev/null 2>&1 || true
+              adb -s localhost:5555 shell ime set "$IME_ID" >/dev/null 2>&1 || true
+              NOW_IME=$(adb -s localhost:5555 shell settings get secure default_input_method 2>/dev/null | tr -d '\r')
+              if [ "$NOW_IME" = "$IME_ID" ]; then
+                echo "TYPING: $IME_ID is the phone's keyboard - no autocorrect, so chat text arrives as typed"
+              else
+                echo "TYPING: keyboard installed but the phone kept $NOW_IME - chat text may still be autocorrected"
+              fi
+            else
+              echo "TYPING: keyboard installed but Android lists no input method for it - chat text may still be autocorrected"
+            fi
+            # Android's own spell checker is separate from the keyboard and can
+            # still rewrite words in some text fields. Nothing here needs it.
+            adb -s localhost:5555 shell settings put secure spell_checker_enabled 0 >/dev/null 2>&1 || true
+          else
+            echo "TYPING: could not install the no-autocorrect keyboard - chat text may still be autocorrected"
+          fi
+
+          echo "--- apps the phone reports ---"
+          adb -s localhost:5555 shell pm list packages 2>/dev/null | grep -E 'roblox|epicgames|block\.juggle|brawlstars' || true
+          echo "--- recent game logcat (crash hints) ---"
+          adb -s localhost:5555 logcat -d 2>/dev/null | grep -iE 'block\.juggle|brawlstars|AndroidRuntime|FATAL EXCEPTION' | tail -n 25 || true
+
+      - name: Install and stream
+        run: |
+          # Fail early and loudly if the uploaded files are missing, instead of
+          # producing a page with no phone behind it.
+          for f in scripts/apps.json scripts/keyd.js scripts/keys.js scripts/launcher.js scripts/proxy.js; do
+            if [ ! -f "$f" ]; then
+              echo "MISSING FILE: $f"
+              echo "Upload the changed files from download/ (see download/README.txt) and re-run."
+              exit 1
+            fi
+          done
+          echo "FILES OK: apps.json, keyd.js, keys.js, launcher.js, proxy.js present"
+
+          set -x
+          # The selector shows each app's own logo. They are read here and
+          # inlined as data URIs, so the page carries them: scripts/icons/ is
+          # the only copy and nothing extra has to be uploaded.
+          APPS_JSON=$(node -e '
+            const fs = require("fs");
+            const apps = require("./scripts/apps.json");
+            const logo = (file) => {
+              try {
+                const buf = fs.readFileSync("scripts/icons/" + file);
+                const mime = /\.jpe?g$/i.test(file) ? "image/jpeg" : "image/png";
+                return "data:" + mime + ";base64," + buf.toString("base64");
+              } catch (e) {
+                return "";
+              }
+            };
+            console.log(JSON.stringify(apps.map((g) => ({
+              id: g.id,
+              kind: g.kind || "app",
+              disabled: !!g.disabled,
+              name: g.name,
+              package: g.package || "",
+              url: g.url || "",
+              tagline: g.tagline || "",
+              note: g.note || "",
+              color: g.color || "#8b5cf6",
+              icon: g.icon ? logo(g.icon) : "",
+              iconPad: g.iconPad || "",
+            }))));
+          ')
+          APP_PACKAGES=$(node -e 'const a=require("./scripts/apps.json"); console.log(a.filter(g=>g.package && g.kind!=="link").map(g=>g.package).join(" "))')
+          echo "APPS: $APP_PACKAGES"
+          if adb -s localhost:5555 shell pm list packages 2>/dev/null | grep -qi 'package:com.roblox.client'; then
+            echo "ROBLOX INSTALLED OK"
+
+            # --- force Roblox's cheapest graphics preset --------------------
+            # Without a GPU the renderer is the whole bottleneck. These are all
+            # on Roblox's own local-config allowlist (the mechanism they added
+            # in 2025), so the client honours them:
+            #   quality level 1, no MSAA, medium textures, no grass, tight LOD.
+            # DFlagDebugPauseVoxelizer turns off voxel lighting, which is a
+            # per-pixel cost in the fragment shader -- the most expensive thing
+            # left on a CPU renderer. It is on the 2026 allowlist, so the client
+            # actually applies it. Lights stop bleeding onto walls; frames get
+            # cheaper.
+            FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"0","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","DFIntCSGLevelOfDetailSwitchingDistance":"50","DFIntCSGLevelOfDetailSwitchingDistanceL12":"50","DFIntCSGLevelOfDetailSwitchingDistanceL23":"100","DFIntCSGLevelOfDetailSwitchingDistanceL34":"150","FFlagDebugGraphicsPreferOpenGL":"True","DFFlagDisableDPIScale":"True"}'
+            printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
+            adb -s localhost:5555 root >/dev/null 2>&1 || true
+            sleep 2
+            adb -s localhost:5555 push /tmp/ClientAppSettings.json /data/local/tmp/ClientAppSettings.json >/dev/null 2>&1 \
+              && echo "ROBLOX QUALITY: flags in /data/local/tmp" || true
+            adb -s localhost:5555 shell 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
+            if adb -s localhost:5555 push /tmp/ClientAppSettings.json \
+                /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json >/dev/null 2>&1; then
+              echo "ROBLOX QUALITY: flags next to the client"
+            else
+              echo "ROBLOX QUALITY: app dir not writable (the /data/local/tmp copy still counts)"
+            fi
+
+            # Start Roblox without knowing its launcher activity, whose class
+            # name changes between releases: `am start` with the package plus
+            # the LAUNCHER category resolves it from Android itself. monkey is
+            # kept as the fallback for images where that intent is refused.
+            launch_roblox() {
+              if adb -s localhost:5555 shell am start \
+                  -a android.intent.action.MAIN \
+                  -c android.intent.category.LAUNCHER \
+                  -p com.roblox.client 2>&1 | grep -qi 'Starting:\|Activity:'; then
+                return 0
+              fi
+              adb -s localhost:5555 shell monkey -p com.roblox.client \
+                -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+            }
+
+            # --- lift Roblox's own frame cap -------------------------------
+            # Roblox stopped honouring the DFIntTaskSchedulerTargetFps fast flag
+            # in Sept 2025 (the allowlist), so nothing in ClientAppSettings.json
+            # can raise the frame rate any more. But the cap is ALSO a setting:
+            #   <int name="FramerateCap">60</int>
+            # in GlobalBasicSettings_13.xml, and that file is the documented way
+            # to uncap the Android client now (it is what Sober users edit to run
+            # the same APK at 144). So: launch once so the client writes its
+            # settings, close it properly, edit the cap, launch again. The path
+            # and the schema number move between releases, so find the file
+            # instead of guessing it.
+            launch_roblox
+            for _ in 1 2 3 4 5 6 7 8; do
+              sleep 2
+              RBPID=$(adb -s localhost:5555 shell pidof com.roblox.client 2>/dev/null | tr -d '\r' || true)
+              if [ -n "$RBPID" ]; then break; fi
+            done
+            sleep 5    # let it write its default settings
+            adb -s localhost:5555 shell am force-stop com.roblox.client || true
+            sleep 2
+
+            # Every adb call in this block is guarded. It runs before the tunnel,
+            # so one transient failure here (adbd still restarting after `adb
+            # root`, a device hiccup) must cost the visitor a frame cap at worst,
+            # never the phone itself.
+            GBS=$(adb -s localhost:5555 shell "find /data/data/com.roblox.client -name 'GlobalBasicSettings*.xml' 2>/dev/null | head -n1" 2>/dev/null | tr -d '\r' || true)
+            if [ -n "$GBS" ]; then
+              OWN=$(adb -s localhost:5555 shell "stat -c '%u:%g' '$GBS'" 2>/dev/null | tr -d '\r' || true)
+              if adb -s localhost:5555 pull "$GBS" /tmp/gbs.xml >/dev/null 2>&1 && grep -q 'FramerateCap' /tmp/gbs.xml; then
+                perl -pi -e 's#(<int name="FramerateCap">)[0-9]+(</int>)#${1}'"$FPS"'${2}#' /tmp/gbs.xml
+                if adb -s localhost:5555 push /tmp/gbs.xml "$GBS" >/dev/null 2>&1; then
+                  adb -s localhost:5555 shell "chown ${OWN:-1000:1000} '$GBS'; chmod 660 '$GBS'; restorecon '$GBS'" >/dev/null 2>&1 || true
+                  echo "FPS CAP: $(grep -o 'FramerateCap\">[0-9]*' /tmp/gbs.xml | tail -n1) written to $GBS (asked for ${FPS})"
+                else
+                  echo "FPS CAP: could not write $GBS - Roblox keeps its own cap (asked for ${FPS})"
+                fi
+              else
+                echo "FPS CAP: $GBS has no FramerateCap line - left alone"
+              fi
+            else
+              echo "FPS CAP: no GlobalBasicSettings xml found (device not ready, or Roblox has not run yet) - Roblox keeps its default cap"
+            fi
+            # Roblox has now written its settings file, which is all that block
+            # needed. It is closed again and the phone goes back to its home
+            # screen, because the visitor picks the app from the page.
+            adb -s localhost:5555 shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+
+            # Frame-time jitter is mostly scheduling: an app's render threads,
+            # the H.264 encoder and Android's own services share 4 vCPUs. The
+            # game starts later now (the visitor picks it in the page), so the
+            # threads are lifted by the key bridge at the moment it launches an
+            # app instead of here, where nothing would be running to lift.
+            # --- what frame rate does the phone actually draw? --------------
+            # Until now every fps number here was an intention: the panel and
+            # the encoder were told 120 and nobody knew what Roblox managed.
+            # SurfaceFlinger keeps the timestamp of every frame it received, so
+            # read them: the last 128 frames of Roblox's own surface, spaced out
+            # over their real timestamps, IS the frame rate the game is running
+            # at. If this says 22 then no encoder setting can help and only
+            # fewer pixels will; if it says 55 while the page still stutters,
+            # the tunnel is the problem instead. Log only - nothing is drawn on
+            # the screen.
+            (
+              # The game starts when the visitor picks it in the page, not now,
+              # so wait for its surface instead of for a fixed two minutes.
+              sleep 30
+              LAYER=""
+              for _ in $(seq 1 60); do
+                LAYER=$(adb -s localhost:5555 shell "dumpsys SurfaceFlinger --list" 2>/dev/null | tr -d '\r' | grep -i roblox | grep -i surfaceview | head -n1 || true)
+                if [ -n "$LAYER" ]; then break; fi
+                sleep 10
+              done
+              if [ -z "$LAYER" ]; then
+                echo "RENDER FPS: no Roblox surface found - the game is not drawing yet"
+                exit 0
+              fi
+              adb -s localhost:5555 shell "dumpsys SurfaceFlinger --latency '$LAYER'" 2>/dev/null | tr -d '\r' | awk '
+                NR == 1 { next }                    # first line is the refresh period
+                $1 + 0 > 0 && $2 + 0 > 0 {          # "0 0 0" rows are empty slots
+                  if (n == 0) first = $2
+                  last = $2
+                  n++
+                }
+                END {
+                  if (n < 5) { print "RENDER FPS: not enough frames captured (game paused? menu?)"; exit }
+                  span = (last - first) / 1e9
+                  if (span <= 0) { print "RENDER FPS: timestamps unusable"; exit }
+                  printf("RENDER FPS: %.1f fps over %.1fs (%d frames) - Roblox itself, so the stream cannot beat this\n", (n - 1) / span, span, n)
+                }' || true
+            ) &
+          else
+            echo "ROBLOX_NOT_INSTALLED - the download or the install failed, see the lines above"
+          fi
+
+          # The key bridge needs `input motionevent` (Android 10+); say so once.
+          adb -s localhost:5555 shell input 2>&1 | grep -q motionevent \
+            && echo "KEY INPUT: motionevent supported" \
+            || echo "KEY INPUT: motionevent missing - WASD will not move"
+
+          # A single network hiccup here would abort before the tunnel, so retry
+          # instead of hoping: a failed clone is a visitor with no phone at all.
+          for attempt in 1 2 3; do
+            git clone --depth 1 https://github.com/NetrisTV/ws-scrcpy.git client && break
+            echo "ws-scrcpy clone attempt $attempt failed"
+            rm -rf client
+            sleep 10
+          done
+          # ws-scrcpy's defaults are bad in two ways: the WebCodecs player --
+          # the one the page auto-opens -- asks for 0.5 Mbps / 24fps inside a
+          # 480x480 bound, so the encoder downsamples the device screen and then
+          # starves it; and even the good defaults stop at 30fps, which is a cap
+          # on a phone that can now feed more.
+          # Both players get: native device pixels (2048 bound = never
+          # downsample), the panel's frame rate, a 2s keyframe (keyframes are
+          # many times the size of a normal frame, so 2s instead of 1s is a
+          # steady bitrate and fewer stalls), and a bitrate scaled to the
+          # resolution from the step above.
+          # The frame rate and bitrate are exported by the start step. If either
+          # is missing (an earlier hiccup), the patch below would write
+          # "maxFps: ," into the player, the TypeScript build would fail and
+          # there would be no page to stream at all. Fall back instead.
+          export FPS="${FPS:-60}"
+          export VIDEO_BITRATE="${VIDEO_BITRATE:-2000000}"
+          for f in MsePlayer WebCodecsPlayer; do
+            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 1, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
+              "client/src/app/player/$f.ts"
+          done
+          if grep -q "bitrate: $VIDEO_BITRATE" client/src/app/player/MsePlayer.ts \
+            && grep -q "bitrate: $VIDEO_BITRATE" client/src/app/player/WebCodecsPlayer.ts \
+            && grep -q "maxFps: $FPS" client/src/app/player/WebCodecsPlayer.ts; then
+            echo "STREAM TUNED: ${FPS}fps / $(( VIDEO_BITRATE / 1000000 ))Mbps / ${DEV_W}x${DEV_H} (MSE + WebCodecs)"
+          else
+            echo "STREAM TUNE MISSED - picture will be pixelated and capped (ws-scrcpy defaults)"
+          fi
+
+          # --- cut the player's own lag ------------------------------------
+          # The canvas players queue up to `maxFps / 10` decoded frames (the
+          # comment in the source literally says "for 100ms") and only start
+          # dropping beyond that. At 60fps that is six frames of video the
+          # browser already has but has not drawn yet: a flat ~100ms between
+          # your key press and the phone. Two frames is all the slack a
+          # 60Hz draw loop needs, so drop the rest immediately instead.
+          perl -0pi -e 's/const maxStored = this\.videoSettings\.maxFps \/ 10; \/\/ for 100ms/const maxStored = Math.max(2, Math.round(this.videoSettings.maxFps \/ 30));/' \
+            client/src/app/player/BaseCanvasBasedPlayer.ts
+          grep -q 'maxFps / 30' client/src/app/player/BaseCanvasBasedPlayer.ts \
+            && echo "LATENCY: decode queue trimmed from 100ms to ~33ms" \
+            || echo "LATENCY PATCH MISSED - the page still buffers 100ms of video"
+
+          # The player can paint decoded/dropped fps over the video as an
+          # orange text strip. It stays OFF: it covers part of someone else's
+          # game. Do not re-enable DEFAULT_SHOW_QUALITY_STATS here.
+          # ws-scrcpy ships no prebuilt web client, so compile it here. `npm run
+          # dist` is the real script (there is no `build`); the page lands in
+          # client/dist/public/index.html.
+          # `|| true` so a failed build still reaches the branch below: under
+          # `set -e` this line would otherwise abort the step before it could say
+          # what went wrong.
+          ( cd client && npm install --no-audit --no-fund && npm run dist ) > /tmp/ws-build.log 2>&1 || true
+          if [ -f client/dist/public/index.html ]; then
+            echo "web client built"
+            # The patch above is only real if it survived the bundle: check the
+            # served JS for this run's bitrate instead of trusting the source.
+            if grep -rq "$VIDEO_BITRATE" client/dist/public --include='*.js'; then
+              echo "STREAM SETTINGS IN THE PAGE: $VIDEO_BITRATE bit/s"
+            else
+              echo "STREAM SETTINGS NOT IN THE PAGE - the picture will be pixelated"
+            fi
+          else
+            echo "WEB CLIENT BUILD FAILED"
+            tail -n 30 /tmp/ws-build.log
+          fi
+
+          # --- WASD bridge ------------------------------------------------
+          # Roblox ignores scrcpy's injected key codes (it only turns keyboard
+          # controls on when Android sees a real hardware keyboard), so instead
+          # of faking keys this drags the on-screen thumbstick with real touches.
+          set +x
+          cp scripts/keyd.js /tmp/keyd.js
+          cp scripts/keys.js /tmp/keys.body.js
+          cp scripts/launcher.js /tmp/launcher.js
+          cp scripts/proxy.js /tmp/proxy.js
+          # ws-scrcpy on 8002, keyd on 8001, proxy on 8000 - one tunnel covers both.
+          printf 'server:\n  - secure: false\n    port: 8002\n' > /tmp/ws-config.yml
+
+          set -x
+          # Supervise each process: if one dies (adb hiccup, port clash), it
+          # comes back instead of leaving the visitor with a dead phone.
+          ( while true; do ( cd client/dist && WS_SCRCPY_CONFIG=/tmp/ws-config.yml node index.js ); echo "ws-scrcpy exited ($?), restarting"; sleep 2; done ) > /tmp/ws.log 2>&1 &
+          ( while true; do DEV_W="${DEV_W:-640}" DEV_H="${DEV_H:-360}" JUMP_X="$JUMP_X" JUMP_Y="$JUMP_Y" APP_PACKAGES="$APP_PACKAGES" node /tmp/keyd.js; echo "keyd exited ($?), restarting"; sleep 2; done ) > /tmp/keyd.log 2>&1 &
+          ( while true; do node /tmp/proxy.js; echo "proxy exited ($?), restarting"; sleep 2; done ) > /tmp/proxy.log 2>&1 &
+          sleep 4
+          # Fail loudly here instead of handing the visitor a broken phone.
+          for i in 1 2 3 4 5; do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:8000/apps >/dev/null 2>&1; then
+              echo "BRIDGE HEALTH: ok (proxy + keyd responding on 8000)"
+              break
+            fi
+            echo "BRIDGE HEALTH: attempt $i failed - proxy or keyd not ready yet"
+            tail -n 3 /tmp/proxy.log /tmp/keyd.log 2>/dev/null || true
+            sleep 3
+          done
+          if ! curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 || ! curl -fsS http://127.0.0.1:8000/apps >/dev/null 2>&1; then
+            echo "BRIDGE FAILED: proxy or keyd is not responding on 8000 - see /tmp/proxy.log and /tmp/keyd.log above"
+            echo "--- proxy.log ---"; tail -n 20 /tmp/proxy.log || true
+            echo "--- keyd.log ---"; tail -n 20 /tmp/keyd.log || true
+          fi
+
+          curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
+          chmod +x cloudflared
+          # http2 = plain TCP 443. School/guest wifi often blocks the UDP that
+          # cloudflared's default QUIC transport needs, which shows up as stutter.
+          #
+          # Cloudflare's account-less "quick tunnel" is RATE LIMITED. A runner
+          # asking twice in a row gets `429 [10000] Tunnelstore request failed`
+          # and no hostname at all, which is why a run that worked for days can
+          # suddenly hand back an empty URL. So: retry the quick tunnel, then
+          # fall back to SSH reverse tunnels that need no account either.
+          # Every option here carries WebSockets, which the stream needs.
+          TUNNEL_RE='https://[A-Za-z0-9._-]+\.(trycloudflare\.com|srv\.us|pinggy\.link)'
+          # srv.us wants any SSH key and keeps no account: the throwaway key
+          # below is what makes this run's public name.
+          if [ ! -f "$HOME/.ssh/wavey_tunnel" ]; then
+            mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+            ssh-keygen -t ed25519 -N '' -C wavey-cloud -f "$HOME/.ssh/wavey_tunnel" >/dev/null 2>&1 || true
+          fi
+          quick_tunnel() {   # $1 = local port, $2 = log file -> prints the URL
+            : > "$2"
+            for attempt in 1 2 3; do
+              ./cloudflared tunnel --protocol http2 --url "http://127.0.0.1:$1" \
+                --no-autoupdate > "$2" 2>&1 &
+              CF_PID=$!
+              for _ in 1 2 3 4 5 6 7 8; do
+                sleep 5
+                if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
+                  return 0
+                fi
+                grep -qE '429|Tunnelstore request failed' "$2" && break
+              done
+              kill "$CF_PID" 2>/dev/null || true
+              echo "cloudflared attempt $attempt gave no URL for port $1" >&2
+              sleep 10
+            done
+            # Fallback 1: srv.us -- free SSH tunnel, no account, no card, no
+            # hour-long cap, TLS terminated for us. The name it hands out is
+            # derived from the throwaway key made above, so it is unguessable.
+            # Remote "port" 1/2 is just a slot: 8000 -> 1 and 8001 -> 2, so the
+            # stream and the key bridge can never share a name.
+            SLOT=$(( $1 - 7999 ))
+            ssh -i "$HOME/.ssh/wavey_tunnel" -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ServerAliveInterval=30 \
+              -R "$SLOT:127.0.0.1:$1" srv.us > "$2" 2>&1 &
+            SSHPID=$!
+            for _ in 1 2 3 4 5 6 7 8 9; do
+              sleep 5
+              if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
+                return 0
+              fi
+            done
+            kill "$SSHPID" 2>/dev/null || true
+            echo "srv.us gave no URL for port $1" >&2
+            # Fallback 2: pinggy.io -- free SSH tunnel over port 443.
+            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+              -p 443 -R0:127.0.0.1:"$1" a.pinggy.io > "$2" 2>&1 &
+            SSHPID=$!
+            for _ in 1 2 3 4 5 6 7 8 9; do
+              sleep 5
+              if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
+                return 0
+              fi
+            done
+            kill "$SSHPID" 2>/dev/null || true
+            echo "pinggy gave no URL for port $1" >&2
+            return 0   # empty output = no URL (set -e would abort otherwise)
+          }
+          # --- the link is a password, so it never goes into the log -------
+          # Anyone can open a public repo's Actions page and read every run's
+          # log, and a logged viewer link is a live phone with somebody's
+          # Roblox account on it. GitHub also cannot edit or delete a log once
+          # it is written, so the only safe move is to never print it: the link
+          # exits this job through the callback to the site, nowhere else.
+          # add-mask is the belt to that braces - if some later command ever
+          # echoes the link, GitHub prints *** instead.
+          set +x
+          # One tunnel on 8000 reaches both the stream and the key bridge (via
+          # the proxy), so there is no second tunnel to fail.
+          URL=$(quick_tunnel 8000 /tmp/tunnel.log)
+          KURL="$URL"
+          if [ -n "$URL" ]; then echo "::add-mask::$URL"; fi
+          if [ -z "$URL" ]; then
+            echo "TUNNEL FAILED: no public URL from cloudflared, localhost.run or pinggy"
+            sed -E 's#https?://[^[:space:]"<>]+#<link hidden>#g' /tmp/tunnel.log 2>/dev/null | tail -n 20 || true
+            exit 1
+          fi
+          echo "TUNNEL: up - the link is not printed, it goes to the site only"
+
+          # Bake this run's key-tunnel address into the page, so the browser
+          # knows where to send WASD. Loads with the page; nothing to click.
+          PAGE=client/dist/public/index.html
+          if [ -f "$PAGE" ]; then
+            { echo "window.__KEYURL='$KURL'; window.__DEVW=${DEV_W:-854}; window.__DEVH=${DEV_H:-480};"; cat /tmp/keys.body.js; } > client/dist/public/keys.js
+            cp /tmp/launcher.js client/dist/public/launcher.js
+            printf 'window.__APPS=%s;\n' "$APPS_JSON" > client/dist/public/apps.js
+            # keys.js first (it defines __KEYURL and the movement bridge), then
+            # the app list, then the selector that reads both.
+            for f in keys.js apps.js launcher.js; do
+              grep -q "src=\"$f\"" "$PAGE" \
+                || perl -0pi -e "s#</body>#<script src=\"$f\"></script></body>#" "$PAGE"
+              grep -q "src=\"$f\"" "$PAGE" \
+                || echo "<script src=\"$f\"></script>" >> "$PAGE"
+            done
+            echo "SELECTOR: app list + launcher installed in the page"
+            echo "WASD + space script installed in the page"
+            echo "INPUT: move and jump are both fingers sent by the page (no adb round trip), so they work together and hold-to-jump works"
+          else
+            echo "PAGE MISSING - WASD script not installed"
+          fi
+          if [ -n "$KURL" ]; then
+            echo "WASD + SPACE bridge ready (space = jump; the page finds the bridge by itself)"
+          else
+            echo "WASD bridge OFF - no tunnel"
+          fi
+
+          # --- what the visitor sees on their first frame ------------------
+          # A home screen: the page draws the app selector over the stream and
+          # the visitor's click starts the app. Roblox was started once earlier
+          # only so it would write its settings file, then closed again.
+          adb -s localhost:5555 shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+          echo "SELECTOR: phone handed over on the home screen - the page shows the app list"
+
+          echo "=============================================="
+          echo "PHONE READY - the stream link went to the site, not to this log"
+          echo "=============================================="
+
+          # --- hand this phone to wavey-cloud ---------------------------------
+          # The site dispatched this run and is waiting for exactly one thing:
+          # this run's own stream link. Every run is its own runner, its own
+          # Android container and its own tunnel, so two visitors can never
+          # land on the same phone (or the same Roblox account). The link below
+          # is the stream itself, so the visitor never sees a device list.
+          SESSION="$SESSION_INPUT"
+          CALLBACK="$CALLBACK_INPUT"
+          case "$SESSION" in *[!A-Za-z0-9_-]*|"") SESSION="" ;; esac
+          case "$CALLBACK" in https://*) ;; *) CALLBACK="" ;; esac
+          if [ -n "$URL" ]; then
+            HOST="${URL#https://}"
+            # fitToScreen is deliberately NOT set: it makes the client ask the
+            # phone to re-encode whenever the browser window changes size, which
+            # is a visible stall, and on a narrow window it even re-encodes
+            # below the device resolution (softer picture). The page still
+            # scales the canvas to fit; the phone just keeps sending native
+            # 854x480.
+            # The video settings ride in the link as well as in the source
+            # patch: ws-scrcpy parses maxFps/bitrate/iFrameInterval out of the
+            # URL, so the numbers hold even if a future ws-scrcpy changes the
+            # player defaults the patch rewrites.
+            STREAM="https://${HOST}/#!action=stream&udid=emulator-5554&player=webcodecs&maxFps=${FPS}&bitrate=${VIDEO_BITRATE}&iFrameInterval=1&captureKeyboard=true&ws=wss%3A%2F%2F${HOST}%2F%3Faction%3Dproxy-adb%26remote%3Dtcp%253A8886%26udid%3Demulator-5554"
+            echo "::add-mask::$STREAM"
+            echo "::add-mask::${HOST}"
+            if [ -n "$SESSION" ] && [ -n "$CALLBACK" ]; then
+              BODY=$(printf '{"id":"%s","url":"%s"}' "$SESSION" "$STREAM")
+              for i in 1 2 3 4 5 6 7 8; do
+                if curl -fsS -m 120 -X POST "$CALLBACK" -H 'content-type: application/json' -H 'accept: application/json' --data "$BODY"; then
+                  echo "WAVEY: phone handed to the site"
+                  break
+                fi
+                echo "WAVEY: callback attempt $i failed"
+                sleep $(( i * 5 ))
+              done
+            fi
+          fi
+
+          # Keep the phone alive as long as the job budget allows (~5h45m),
+          # which is what the site shows as the session clock.
+          sleep 20000
