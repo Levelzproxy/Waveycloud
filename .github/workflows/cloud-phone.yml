@@ -44,7 +44,7 @@ on:
       fps:
         description: "Panel + Roblox frame cap: 60 (default), 90, 120. Honest note: 4 CPU cores with no GPU draw Roblox far below this, so asking for 120 changes the ceiling, not the frame rate - read RENDER FPS in the log to see what the game really runs at."
         required: false
-        default: "60"
+        default: "30"
       jump_position:
         description: "Only if space does not jump: jump button spot as x,y fractions of the screen (empty = automatic)"
         required: false
@@ -164,9 +164,9 @@ jobs:
           # and every input lands a second late. 14 lands around 5.7 Mbps at
           # 854x480/60 -- sharp enough to read, and small enough that the queue
           # stays empty.
-          VIDEO_BITRATE=$(( W * H * 14 ))
+          VIDEO_BITRATE=$(( W * H * 20 ))
           if [ "$VIDEO_BITRATE" -lt 3000000 ]; then VIDEO_BITRATE=3000000; fi
-          if [ "$VIDEO_BITRATE" -gt 8000000 ]; then VIDEO_BITRATE=8000000; fi
+          if [ "$VIDEO_BITRATE" -gt 12000000 ]; then VIDEO_BITRATE=12000000; fi
           echo "bitrate: $(( VIDEO_BITRATE / 1000000 )) Mbps"
           echo "VIDEO_BITRATE=$VIDEO_BITRATE" >> "$GITHUB_ENV"
 
@@ -215,17 +215,29 @@ jobs:
             echo "BARS: could not patch build.prop - immersive mode is the only hope"
           fi
           docker rm -f redroid-props >/dev/null 2>&1 || true
+          # Use host GPU acceleration only when the runner exposes a render node.
+          # GitHub-hosted runners do not, so this stays in guest (software) mode there.
+          GPU_MOUNT=()
+          if [ -e /dev/dri/renderD128 ]; then
+            GPU_MODE=host
+            GPU_MOUNT=(--device /dev/dri)
+            echo "GPU: host render node found - using host acceleration"
+          else
+            GPU_MODE=guest
+            echo "GPU: no render node - using software guest renderer"
+          fi
           docker run -d --privileged --name redroid \
-            --memory 8g --cpus 4 \
+            --memory 12g --cpus 4 \
             -v "$HOME/data:/data" \
             -p 127.0.0.1:5555:5555 \
+            ${GPU_MOUNT[@]+"${GPU_MOUNT[@]}"} \
             ${PROPS_MOUNT[@]+"${PROPS_MOUNT[@]}"} \
             "$IMG" \
             androidboot.redroid_width=$W \
             androidboot.redroid_height=$H \
             androidboot.redroid_dpi=160 \
             androidboot.redroid_fps=$FPS \
-            androidboot.redroid_gpu_mode=guest \
+            androidboot.redroid_gpu_mode=$GPU_MODE \
             androidboot.redroid_vm_heap=512m \
             androidboot.use_memfd=1
           sleep 5
@@ -503,7 +515,7 @@ jobs:
             # left on a CPU renderer. It is on the 2026 allowlist, so the client
             # actually applies it. Lights stop bleeding onto walls; frames get
             # cheaper.
-            FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"2","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","DFIntCSGLevelOfDetailSwitchingDistance":"100","DFIntCSGLevelOfDetailSwitchingDistanceL12":"100","DFIntCSGLevelOfDetailSwitchingDistanceL23":"200","DFIntCSGLevelOfDetailSwitchingDistanceL34":"300"}'
+            FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"0","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","DFIntCSGLevelOfDetailSwitchingDistance":"50","DFIntCSGLevelOfDetailSwitchingDistanceL12":"50","DFIntCSGLevelOfDetailSwitchingDistanceL23":"100","DFIntCSGLevelOfDetailSwitchingDistanceL34":"150","FFlagDebugGraphicsPreferOpenGL":"True","DFFlagDisableDPIScale":"True"}'
             printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
             adb -s localhost:5555 root >/dev/null 2>&1 || true
             sleep 2
@@ -656,7 +668,7 @@ jobs:
           export FPS="${FPS:-60}"
           export VIDEO_BITRATE="${VIDEO_BITRATE:-2000000}"
           for f in MsePlayer WebCodecsPlayer; do
-            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 2, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
+            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 1, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
               "client/src/app/player/$f.ts"
           done
           if grep -q "bitrate: $VIDEO_BITRATE" client/src/app/player/MsePlayer.ts \
@@ -674,7 +686,7 @@ jobs:
           # browser already has but has not drawn yet: a flat ~100ms between
           # your key press and the phone. Two frames is all the slack a
           # 60Hz draw loop needs, so drop the rest immediately instead.
-          perl -0pi -e 's/const maxStored = this\.videoSettings\.maxFps \/ 10; \/\/ for 100ms/const maxStored = Math.max(1, Math.round(this.videoSettings.maxFps \/ 30));/' \
+          perl -0pi -e 's/const maxStored = this\.videoSettings\.maxFps \/ 10; \/\/ for 100ms/const maxStored = Math.max(2, Math.round(this.videoSettings.maxFps \/ 30));/' \
             client/src/app/player/BaseCanvasBasedPlayer.ts
           grep -q 'maxFps / 30' client/src/app/player/BaseCanvasBasedPlayer.ts \
             && echo "LATENCY: decode queue trimmed from 100ms to ~33ms" \
@@ -889,7 +901,7 @@ jobs:
             # patch: ws-scrcpy parses maxFps/bitrate/iFrameInterval out of the
             # URL, so the numbers hold even if a future ws-scrcpy changes the
             # player defaults the patch rewrites.
-            STREAM="https://${HOST}/#!action=stream&udid=emulator-5554&player=webcodecs&maxFps=${FPS}&bitrate=${VIDEO_BITRATE}&iFrameInterval=2&captureKeyboard=true&ws=wss%3A%2F%2F${HOST}%2F%3Faction%3Dproxy-adb%26remote%3Dtcp%253A8886%26udid%3Demulator-5554"
+            STREAM="https://${HOST}/#!action=stream&udid=emulator-5554&player=webcodecs&maxFps=${FPS}&bitrate=${VIDEO_BITRATE}&iFrameInterval=1&captureKeyboard=true&ws=wss%3A%2F%2F${HOST}%2F%3Faction%3Dproxy-adb%26remote%3Dtcp%253A8886%26udid%3Demulator-5554"
             echo "::add-mask::$STREAM"
             echo "::add-mask::${HOST}"
             if [ -n "$SESSION" ] && [ -n "$CALLBACK" ]; then
