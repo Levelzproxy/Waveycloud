@@ -117,17 +117,17 @@ jobs:
           ANDROID="${ANDROID:-15}"
           case "$ANDROID" in
             11) IMG="redroid/redroid:11.0.0-latest" ;;
-            12) IMG="redroid/redroid:12.0.0_64only-latest" ;;
-            13) IMG="redroid/redroid:13.0.0_64only-latest" ;;
-            14) IMG="redroid/redroid:14.0.0_64only-latest" ;;
-            *)  IMG="redroid/redroid:15.0.0_64only-latest" ;;
+            12) IMG="redroid/redroid:12.0.0-latest" ;;
+            13) IMG="redroid/redroid:13.0.0-latest" ;;
+            14) IMG="redroid/redroid:14.0.0-latest" ;;
+            *)  IMG="redroid/redroid:15.0.0-latest" ;;
           esac
           echo "image: $IMG"
           if docker pull -q "$IMG" >/dev/null 2>&1; then
-            echo "ARMSUPPORT: $IMG carries libndk_translation - arm64 games can run"
+            echo "ARMSUPPORT: $IMG is a native arm64 redroid image - arm64 games can run"
           else
-            IMG="redroid/redroid:15.0.0_64only-latest"
-            echo "ARMSUPPORT: could not get the translator image, plain redroid instead - arm64 games will not run"
+            IMG="redroid/redroid:15.0.0-latest"
+            echo "ARMSUPPORT: could not get the redroid image - arm64 games will not run"
           fi
 
           # Pixels are the cheapest performance lever there is on a software
@@ -412,7 +412,7 @@ jobs:
           # word and never auto-capitalises, so what is typed is what lands in
           # Roblox's chat box. It ships an x86_64 build, so it runs here.
           KB=/tmp/unexpected-keyboard.apk
-          if echo "$ABIS" | grep -q 'x86' && curl -fL --retry 3 --max-time 300 --compressed \
+          if curl -fL --retry 3 --max-time 300 --compressed \
                -o "$KB" https://f-droid.org/repo/juloo.keyboard2_58.apk \
              && adb -s localhost:5555 install -r "$KB" >/dev/null 2>&1; then
             # `ime list -s` shows only keyboards that are already ENABLED, so
@@ -437,11 +437,7 @@ jobs:
             # still rewrite words in some text fields. Nothing here needs it.
             adb -s localhost:5555 shell settings put secure spell_checker_enabled 0 >/dev/null 2>&1 || true
           else
-            if echo "$ABIS" | grep -q 'x86'; then
-              echo "TYPING: could not install the no-autocorrect keyboard - chat text may still be autocorrected"
-            else
-              echo "TYPING: no x86 keyboard build on this arm64 phone - chat text may still be autocorrected"
-            fi
+            echo "TYPING: could not install the no-autocorrect keyboard - chat text may still be autocorrected"
           fi
 
           echo "--- apps the phone reports ---"
