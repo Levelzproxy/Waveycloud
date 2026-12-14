@@ -251,12 +251,22 @@ jobs:
           if [ "$MEM_GB" -gt 12 ]; then MEM_GB=12; fi
           echo "CPU: $CORES cores, ${RAM_MB} MB RAM - container gets $CORES cores and ${MEM_GB}g"
           echo "RUNNER_CORES=$CORES" >> "$GITHUB_ENV"
+          # SwiftShader starts one rasterizer thread per CPU it can SEE, not per
+          # CPU it may use, and it reads SwiftShader.ini from the process working
+          # directory - which is "/" for SurfaceFlinger and for every app. So put
+          # the file at the container's root: on a 4-core runner that stops it
+          # from claiming threads it does not have. If the image ignores the file
+          # nothing changes; it is a read-only mount.
+          printf '[Processor]\nThreadCount=%s\n' "$CORES" > /tmp/SwiftShader.ini
+          SHADER_MOUNT=(-v /tmp/SwiftShader.ini:/SwiftShader.ini:ro)
+          echo "SWIFTSHADER: ThreadCount=$CORES (read from /SwiftShader.ini)"
           docker run -d --privileged --name redroid \
             --memory ${MEM_GB}g --cpus "$CORES" \
             -v "$HOME/data:/data" \
             -p 127.0.0.1:5555:5555 \
             ${GPU_MOUNT[@]+"${GPU_MOUNT[@]}"} \
             ${PROPS_MOUNT[@]+"${PROPS_MOUNT[@]}"} \
+            ${SHADER_MOUNT[@]+"${SHADER_MOUNT[@]}"} \
             "$IMG" \
             androidboot.redroid_width=$W \
             androidboot.redroid_height=$H \
@@ -266,12 +276,12 @@ jobs:
             androidboot.redroid_vm_heap=512m \
             androidboot.use_memfd=1 \
             androidboot.redroid_omx=0 \
-            ro.config.low_ram=true \
+            ro.surface_flinger.supports_background_blur=0 \
+            ro.surface_flinger.max_frame_buffer_acquired_buffers=2 \
             debug.sf.nobootanimation=1 \
             ro.logd.kernel=0 \
             ro.logd.auditd=0 \
-            debug.hwui.renderer=opengl \
-            ro.surface_flinger.max_frame_buffer_acquired_buffers=2
+            debug.hwui.renderer=opengl
           sleep 5
           docker logs redroid | tail -n 30 || true
           for i in $(seq 1 60); do
@@ -293,17 +303,22 @@ jobs:
           # output, so a phone left at 5/15 arrives quiet (the same trap the
           # redroid WebRTC work hit).
           adb -s localhost:5555 shell media volume --stream 3 --set 15 >/dev/null 2>&1 || true
-          # Latch buffers without waiting for vsync: shaves a frame of latency
-          # and stops SurfaceFlinger from pacing the encoder to the panel.
-          adb -s localhost:5555 shell setprop debug.sf.latch_unsignaled 1 || true
-          # Do not let SurfaceFlinger hold composition until the previous frame
-          # was consumed: on a software renderer that backpressure is what turns
-          # one slow frame into a visible stall.
+          # SurfaceFlinger holds composition until the previous frame was
+          # consumed, which turns one slow software frame into a visible stall.
+          # `disable_backpressure` is the Android 11-12 switch for that;
+          # from 13 the property was dropped and `enable_gl_backpressure`
+          # (default true) is the one to turn off, so set both and let the
+          # Android version pick the one it reads.
           adb -s localhost:5555 shell setprop debug.sf.disable_backpressure 1 || true
-          # Ask for the highest sustained clocks. Most CI VMs have no cpufreq at
-          # all, where this is a no-op; where it does exist it stops the
-          # renderer from downclocking mid-frame.
-          adb -s localhost:5555 shell cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1 || true
+          adb -s localhost:5555 shell setprop debug.sf.enable_gl_backpressure false || true
+          # Region sampling reads pixels back from the composited buffer on the
+          # CPU to feed auto-brightness. No screen here, so skip the readback.
+          adb -s localhost:5555 shell setprop debug.sf.luma_sampling 0 || true
+          # `debug.sf.latch_unsignaled` and `cmd power set-fixed-performance-mode`
+          # were tried before and removed on purpose: Android 13+ ignores the
+          # first (and it could freeze a software display on 12), and the second
+          # is documented by Google as "a lower, more sustainable operating
+          # point", not a speed-up, and does nothing without a Power HAL.
           echo "panel: $(adb -s localhost:5555 shell getprop ro.boot.redroid_fps | tr -d '\r') Hz (asked for ${FPS})"
           # Android 12+ blurs every dialog/recent-app surface in software. On a
           # CPU renderer that is pure cost, so kill blurs and transparency.
@@ -567,7 +582,11 @@ jobs:
             # left on a CPU renderer. It is on the 2026 allowlist, so the client
             # actually applies it. Lights stop bleeding onto walls; frames get
             # cheaper.
-            FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"0","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","DFIntCSGLevelOfDetailSwitchingDistance":"50","DFIntCSGLevelOfDetailSwitchingDistanceL12":"50","DFIntCSGLevelOfDetailSwitchingDistanceL23":"100","DFIntCSGLevelOfDetailSwitchingDistanceL34":"150","FFlagDebugGraphicsPreferOpenGL":"True","DFFlagDisableDPIScale":"True"}'
+            # FFlagDebugSkyGray is on Roblox's allowlist too: a flat grey sky
+            # instead of the skybox, so the software renderer stops shading a
+            # moving cube map every frame. On a CPU rasterizer that is one of
+            # the few allowlisted flags with a real, visible saving.
+            FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"0","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","FFlagDebugSkyGray":"True","DFIntCSGLevelOfDetailSwitchingDistance":"50","DFIntCSGLevelOfDetailSwitchingDistanceL12":"50","DFIntCSGLevelOfDetailSwitchingDistanceL23":"100","DFIntCSGLevelOfDetailSwitchingDistanceL34":"150","FFlagDebugGraphicsPreferOpenGL":"True","DFFlagDisableDPIScale":"True"}'
             printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
             adb -s localhost:5555 root >/dev/null 2>&1 || true
             sleep 2
