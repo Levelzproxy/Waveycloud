@@ -37,11 +37,11 @@ on:
       android:
         description: "Android version: 15 (default, newest with a working display), 14, 13, 12, 11. 11 boots lighter and leaves more CPU for the game, if you want to try it"
         required: false
-        default: "15"
+        default: "11"
       resolution:
         description: "Screen: 640x360 (default, best fps you can still read), 480x270 (chase 60fps), 854x480 (sharp, slower), 1280x720 (slideshow)"
         required: false
-        default: "480x270"
+        default: "640x360"
       fps:
         description: "Panel + Roblox frame cap: 60 (default), 90, 120. Honest note: the free runner has 4 CPU cores and no GPU, so it draws Roblox far below this. Asking for 120 changes the ceiling, not the frame rate - read RENDER FPS in the log to see what the game really runs at."
         required: false
@@ -135,10 +135,10 @@ jobs:
           # Pixels are the cheapest performance lever there is on a software
           # renderer: cost is close to linear in shaded area.
           RES="${{ github.event.inputs.resolution }}"
-          RES="${RES:-480x270}"
+          RES="${RES:-640x360}"
           W="${RES%x*}"; H="${RES#*x}"
           case "$W$H" in
-            ''|*[!0-9]*) W=480; H=270; RES=480x270 ;;
+            ''|*[!0-9]*) W=640; H=360; RES=640x360 ;;
           esac
           echo "screen: ${W}x${H}"
           echo "DEV_W=$W" >> "$GITHUB_ENV"
