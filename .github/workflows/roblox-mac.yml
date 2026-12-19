@@ -55,10 +55,13 @@ jobs:
           fi
           echo "vnc user: $(id "$VNC_USER")"
           # Skip first-login setup screens for the new user.
-          for k in DidSeeSetupAssistant DidSeePrivacy DidSeeScreenTime DidSeeAccessibility DidSeeAppearance DidSeeSiri DidSeeTouchID DidSeeTerms DidSeeTips DidSeeiCloud DidSeeAnalytics DidSeeFileVault DidSeeAppStore DidSeeDisplay DidSeeLanguage; do
+          for k in DidSeeSetupAssistant DidSeePrivacy DidSeeScreenTime DidSeeAccessibility DidSeeAppearance DidSeeAppearanceSetup DidSeeSiri DidSeeSiriSetup DidSeeTouchID DidSeeTerms DidSeeTips DidSeeiCloud DidSeeCloudSetup DidSeeAppleID DidSeeAppleIDSetup DidSeeAnalytics DidSeeFileVault DidSeeAppStore DidSeeDisplay DidSeeLanguage DidSeeTrueTone DidSeeSyncSetup2; do
             sudo -u "$VNC_USER" defaults write com.apple.SetupAssistant "$k" -bool true 2>/dev/null || true
           done
+          sudo -u "$VNC_USER" defaults write com.apple.SetupAssistant GestureMovieSeen -string none 2>/dev/null || true
           sudo -u "$VNC_USER" defaults write com.apple.SetupAssistant LastSeenCloudProductVersion -string "$(sw_vers -productVersion)" 2>/dev/null || true
+          sudo defaults write /var/db/com.apple.SetupAssistant LastSeenCloudProductVersion -string "$(sw_vers -productVersion)" 2>/dev/null || true
+          sudo defaults write /var/db/com.apple.SetupAssistant LastSeenBuddyBuildVersion -string "$(sw_vers -buildVersion)" 2>/dev/null || true
           sudo -u "$VNC_USER" defaults write com.apple.screensaver askForPassword -int 0 2>/dev/null || true
           sudo -u "$VNC_USER" defaults write com.apple.screensaver idleTime -int 0 2>/dev/null || true
           sudo pmset -a sleep 0 displaysleep 0 || true
@@ -70,20 +73,24 @@ jobs:
           # macOS 14+ needs Screen Recording permission for Screen Sharing.
           # Without it you log in and get a black screen. GitHub-hosted macOS
           # images allow TCC.db changes at runtime (actions/runner-images#9529).
+          # Keyboard and mouse input needs a second grant: PostEvent.
+          # Without it the Mac shows the screen but drops every key and click.
           DB="/Library/Application Support/com.apple.TCC/TCC.db"
-          echo "=== TCC screen capture rows before ==="
-          sudo sqlite3 "$DB" "SELECT service,client,auth_value FROM access WHERE service='kTCCServiceScreenCapture';"
+          echo "=== TCC screensharing rows before ==="
+          sudo sqlite3 "$DB" "SELECT service,client,auth_value FROM access WHERE client='com.apple.screensharing.agent';"
           NOW=$(date +%s)
           COLS=$(sudo sqlite3 "$DB" "SELECT count(*) FROM pragma_table_info('access');")
           echo "TCC access columns: $COLS"
-          if [ "$COLS" -ge 17 ]; then
-            SQL="INSERT OR REPLACE INTO access VALUES('kTCCServiceScreenCapture','com.apple.screensharing.agent',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$NOW,NULL,NULL,'UNUSED',$NOW);"
-          else
-            SQL="INSERT OR REPLACE INTO access VALUES('kTCCServiceScreenCapture','com.apple.screensharing.agent',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$NOW);"
-          fi
-          sudo sqlite3 "$DB" "$SQL" || echo "WARNING: TCC.db write failed"
-          echo "=== TCC screen capture rows after ==="
-          sudo sqlite3 "$DB" "SELECT service,client,auth_value FROM access WHERE service='kTCCServiceScreenCapture';"
+          for SVC in kTCCServiceScreenCapture kTCCServicePostEvent; do
+            if [ "$COLS" -ge 17 ]; then
+              SQL="INSERT OR REPLACE INTO access VALUES('$SVC','com.apple.screensharing.agent',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$NOW,NULL,NULL,'UNUSED',$NOW);"
+            else
+              SQL="INSERT OR REPLACE INTO access VALUES('$SVC','com.apple.screensharing.agent',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$NOW);"
+            fi
+            sudo sqlite3 "$DB" "$SQL" || echo "WARNING: TCC.db write failed for $SVC"
+          done
+          echo "=== TCC screensharing rows after ==="
+          sudo sqlite3 "$DB" "SELECT service,client,auth_value FROM access WHERE client='com.apple.screensharing.agent';"
           # Avoid the macOS 15+ "bypass the system private window picker" alert.
           AP="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
           mkdir -p "$(dirname "$AP")"
@@ -140,7 +147,14 @@ jobs:
               if launchctl print "gui/$VUID" >/dev/null 2>&1; then break; fi
               sleep 5
             done
-            echo "GUI session found, opening Roblox"
+            echo "GUI session found, clearing first-login prompts"
+            # Close the Apple Account / Setup Assistant sheet if it opened.
+            for j in 1 2 3; do
+              launchctl asuser "$VUID" sudo -u "$VNC_USER" killall "Setup Assistant" 2>/dev/null || true
+              launchctl asuser "$VUID" sudo -u "$VNC_USER" killall accountsd 2>/dev/null || true
+              sleep 2
+            done
+            echo "opening Roblox"
             for i in $(seq 1 60); do
               launchctl asuser "$VUID" sudo -u "$VNC_USER" open -a /Applications/Roblox.app && break
               sleep 5
@@ -164,6 +178,16 @@ jobs:
           curl -fsSL -o /tmp/novnc.tar.gz https://github.com/novnc/noVNC/archive/refs/heads/master.tar.gz
           rm -rf /tmp/novnc && mkdir -p /tmp/novnc
           tar -xzf /tmp/novnc.tar.gz -C /tmp/novnc --strip-components=1
+          # macOS Screen Sharing does not send a cursor shape, so the browser
+          # hides the mouse pointer. Turn on noVNC's dot cursor by default.
+          python3 - <<'PY'
+          p = '/tmp/novnc/app/ui.js'
+          s = open(p).read()
+          old = "UI.initSetting('show_dot', false);"
+          assert old in s, 'noVNC show_dot setting not found'
+          open(p, 'w').write(s.replace(old, "UI.initSetting('show_dot', true);", 1))
+          print('noVNC dot cursor enabled')
+          PY
           # websockify is not a Homebrew formula. Install it with pip in a venv.
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip -q install --upgrade pip websockify
