@@ -1,0 +1,560 @@
+# Roblox in a browser tab, on a free GitHub-hosted Ubuntu runner.
+#
+# This replaces the macOS runner (roblox-mac.yml), which had no usable GPU and
+# ran at about 0.2 fps. A free running VM has no GPU either, so this workflow
+# uses the path that was playable before: Android in a redroid container with
+# the native x86_64 Roblox build, streamed with scrcpy's WebCodecs player.
+#
+# What is different from the old Android setup:
+#   * Runs on GitHub's free ubuntu-24.04 runner (no self-hosted machine needed).
+#   * Roblox is the native x86_64 split from Google Play (no ARM translation),
+#     so the CPU does not also have to translate ARM instructions.
+#   * redroid runs in guest mode (ANGLE on SwiftShader), 60 Hz panel, and a
+#     small screen (640x360 by default) because software drawing cost grows
+#     with the number of pixels.
+#   * Roblox quality is forced to its lowest level, and its frame cap is set
+#     to the chosen fps.
+#   * Picture and input share one HTTPS tunnel (cloudflared quick tunnel, with
+#     free SSH tunnel fallbacks).
+#
+# HOW TO USE: Actions -> roblox-android -> Run workflow. Wait about 10 min.
+# Open the link in the run's Summary page, tap the Roblox tile, then play.
+# WASD moves, Space jumps, mouse clicks are taps, typing goes to chat.
+# The link is written only to that run's Summary page, and the phone stops
+# when the job ends (about 5h30m max) or when you cancel the run.
+
+name: roblox-android
+
+on:
+  workflow_dispatch:
+    inputs:
+      resolution:
+        description: "Screen size: 640x360 (default), 480x270 (fastest), 854x480 (sharper, slower)"
+        required: false
+        default: "640x360"
+      fps:
+        description: "Frame limit for the screen and Roblox (60 is the ceiling on 4 CPU cores)"
+        required: false
+        default: "60"
+      android:
+        description: "Android version: 12 (default, proven to boot), 11, 13, 14"
+        required: false
+        default: "12"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roblox-android
+  cancel-in-progress: true
+
+jobs:
+  roblox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      RES_INPUT: ${{ github.event.inputs.resolution }}
+      FPS_INPUT: ${{ github.event.inputs.fps }}
+      ANDROID_INPUT: ${{ github.event.inputs.android }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Android kernel modules and tools
+        run: |
+          set -u
+          echo "kernel: $(uname -r)  arch: $(uname -m)"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq adb unzip curl python3 || true
+
+          # GitHub-hosted x86_64 Ubuntu images ship binder_linux. Install the
+          # matching extra modules only if modprobe cannot find it.
+          if ! sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"; then
+            echo "binder not loaded yet, trying linux-modules-extra"
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" \
+              || sudo apt-get install -y -qq linux-modules-extra-azure || true
+            sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
+          fi
+
+          sudo mkdir -p /dev/binderfs
+          sudo mount -t binder binder /dev/binderfs || sudo mount -t binder none /dev/binderfs || true
+          echo "--- binder ---"
+          grep -i binder /proc/filesystems || true
+          ls -l /dev/binder* /dev/binderfs 2>/dev/null || true
+          adb version | head -1
+
+      - name: Start Android (redroid, software rendering)
+        run: |
+          set -u
+          sudo service docker start || true
+          for i in 1 2 3; do docker info >/dev/null 2>&1 && break; sleep 3; done
+          docker info >/dev/null
+
+          ANDROID="${ANDROID_INPUT:-12}"
+          case "$ANDROID" in
+            11) IMG="redroid/redroid:11.0.0-latest" ;;
+            12) IMG="redroid/redroid:12.0.0_64only-latest" ;;
+            13) IMG="redroid/redroid:13.0.0-latest" ;;
+            14) IMG="redroid/redroid:14.0.0_64only-latest" ;;
+            *)  IMG="redroid/redroid:12.0.0_64only-latest" ;;
+          esac
+          echo "image: $IMG"
+          for i in 1 2 3; do docker pull "$IMG" && break; sleep 15; done
+          docker image inspect "$IMG" >/dev/null
+
+          RES="${RES_INPUT:-640x360}"
+          W="${RES%x*}"
+          H="${RES#*x}"
+          case "$W$H" in ''|*[!0-9]*) W=640; H=360; RES=640x360 ;; esac
+          echo "screen: ${W}x${H}"
+          echo "DEV_W=$W" >> "$GITHUB_ENV"
+          echo "DEV_H=$H" >> "$GITHUB_ENV"
+
+          FPS="${FPS_INPUT:-60}"
+          case "$FPS" in ''|*[!0-9]*) FPS=60 ;; esac
+          if [ "$FPS" -lt 15 ] || [ "$FPS" -gt 120 ]; then FPS=60; fi
+          echo "panel: ${FPS} Hz"
+          echo "FPS=$FPS" >> "$GITHUB_ENV"
+
+          VIDEO_BITRATE=$(( W * H * 20 ))
+          if [ "$VIDEO_BITRATE" -lt 3000000 ]; then VIDEO_BITRATE=3000000; fi
+          if [ "$VIDEO_BITRATE" -gt 12000000 ]; then VIDEO_BITRATE=12000000; fi
+          echo "bitrate: $(( VIDEO_BITRATE / 1000000 )) Mbps"
+          echo "VIDEO_BITRATE=$VIDEO_BITRATE" >> "$GITHUB_ENV"
+
+          mkdir -p "$HOME/data"
+
+          # Hide Android's navigation bar. It must be in build.prop, so copy the
+          # image's build.prop, add the line, and bind-mount it back read-only.
+          PROPS_MOUNT=()
+          docker rm -f redroid-props >/dev/null 2>&1 || true
+          if docker create --name redroid-props "$IMG" >/dev/null 2>&1 \
+             && docker cp redroid-props:/system/build.prop /tmp/build.prop >/dev/null 2>&1 \
+             && [ -s /tmp/build.prop ]; then
+            echo 'qemu.hw.mainkeys=1' >> /tmp/build.prop
+            PROPS_MOUNT=(-v /tmp/build.prop:/system/build.prop:ro)
+            echo "BARS: navigation bar disabled in build.prop"
+          else
+            echo "BARS: could not patch build.prop"
+          fi
+          docker rm -f redroid-props >/dev/null 2>&1 || true
+
+          # A free runner has no /dev/dri. Use it only if a future runner has one.
+          GPU_MOUNT=()
+          GPU_MODE=guest
+          if [ -e /dev/dri/renderD128 ]; then
+            GPU_MODE=host
+            GPU_MOUNT=(--device /dev/dri)
+            echo "GPU: render node found, using hardware acceleration"
+          else
+            echo "GPU: none, using software rendering (ANGLE on SwiftShader)"
+          fi
+
+          CORES=$(nproc 2>/dev/null || echo 4)
+          case "$CORES" in ''|*[!0-9]*|0) CORES=4 ;; esac
+          RAM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 16000)
+          case "$RAM_MB" in ''|*[!0-9]*) RAM_MB=16000 ;; esac
+          MEM_GB=$(( (RAM_MB - 2048) / 1024 ))
+          if [ "$MEM_GB" -lt 4 ]; then MEM_GB=4; fi
+          if [ "$MEM_GB" -gt 16 ]; then MEM_GB=16; fi
+          echo "CPU: $CORES cores, ${RAM_MB} MB RAM - phone gets $CORES cores and ${MEM_GB}g"
+
+          docker rm -f redroid >/dev/null 2>&1 || true
+          docker run -d --privileged --name redroid \
+            --memory ${MEM_GB}g --cpus "$CORES" \
+            -v "$HOME/data:/data" \
+            -p 127.0.0.1:5555:5555 \
+            ${GPU_MOUNT[@]+"${GPU_MOUNT[@]}"} \
+            ${PROPS_MOUNT[@]+"${PROPS_MOUNT[@]}"} \
+            "$IMG" \
+            androidboot.redroid_width=$W \
+            androidboot.redroid_height=$H \
+            androidboot.redroid_dpi=160 \
+            androidboot.redroid_fps=$FPS \
+            androidboot.redroid_gpu_mode=$GPU_MODE \
+            androidboot.redroid_vm_heap=512m \
+            androidboot.use_memfd=1
+          sleep 3
+
+          BOOTED=0
+          for i in $(seq 1 60); do
+            adb connect localhost:5555 >/dev/null 2>&1 || true
+            if adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
+              BOOTED=1
+              echo "booted after $((i*5))s"
+              break
+            fi
+            sleep 5
+          done
+          if [ "$BOOTED" != "1" ]; then
+            echo "BOOT FAILED - last container log:"
+            docker logs --tail 80 redroid || true
+            exit 1
+          fi
+          adb devices
+
+          # Animations are pure lag on a software renderer.
+          for k in window_animation_scale transition_animation_scale animator_duration_scale; do
+            adb -s localhost:5555 shell settings put global "$k" 0 || true
+          done
+          adb -s localhost:5555 shell svc power stayon true || true
+          adb -s localhost:5555 shell setprop debug.sf.latch_unsignaled 1 || true
+          adb -s localhost:5555 shell setprop debug.sf.disable_backpressure 1 || true
+          adb -s localhost:5555 shell cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1 || true
+          adb -s localhost:5555 shell settings put global disable_window_blurs 1 || true
+          adb -s localhost:5555 shell settings put secure reduce_transparency 1 || true
+          adb -s localhost:5555 shell settings put secure immersive_mode_confirmations confirmed || true
+          adb -s localhost:5555 shell settings put global policy_control 'immersive.full=*' || true
+
+          bars_eat_area() {
+            local m cur app
+            m=$(adb -s localhost:5555 shell dumpsys window displays 2>/dev/null | tr -d '\r' \
+                | grep -m1 -o 'cur=[0-9]*x[0-9]* app=[0-9]*x[0-9]*' || true)
+            [ -n "$m" ] || return 1
+            cur=${m#cur=}
+            cur=${cur%% *}
+            app=${m##*app=}
+            echo "BARS: display ${cur}, game area ${app}"
+            [ "$cur" != "$app" ]
+          }
+          if bars_eat_area; then
+            echo "BARS: navigation bar still takes screen space, disabling System UI"
+            adb -s localhost:5555 shell pm disable-user --user 0 com.android.systemui >/dev/null 2>&1 || true
+            sleep 3
+            if bars_eat_area; then
+              echo "BARS: still taking screen after that"
+            else
+              echo "BARS: navigation bar gone, Roblox gets the whole screen"
+            fi
+          else
+            echo "BARS: no navigation bar, Roblox gets the whole screen"
+          fi
+
+          echo "android: $(adb -s localhost:5555 shell getprop ro.build.version.release | tr -d '\r') (sdk $(adb -s localhost:5555 shell getprop ro.build.version.sdk | tr -d '\r'))"
+          echo "display: $(adb -s localhost:5555 shell wm size | tr -d '\r')"
+          echo "renderer: $(adb -s localhost:5555 shell dumpsys SurfaceFlinger 2>/dev/null | tr -d '\r' | grep -m1 -i -E 'GLES|swiftshader' || true)"
+          echo "panel: $(adb -s localhost:5555 shell getprop ro.boot.redroid_fps | tr -d '\r') Hz (asked for ${FPS})"
+
+      - name: Install Roblox (native x86_64 build)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rbx
+
+          # Latest Roblox release from the public Google Play mirror. If the
+          # redirect cannot be read, fall back to the known good version.
+          TAG=""
+          for i in 1 2 3; do
+            TAG=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+              https://github.com/Roblox-DeployHistory-Updates/android-runner/releases/latest \
+              2>/dev/null | sed -n 's#.*/releases/tag/##p' || true)
+            [ -n "$TAG" ] && break
+            sleep 5
+          done
+          [ -n "$TAG" ] || TAG=25104
+          echo "Roblox build: $TAG"
+
+          BASE_URL="https://github.com/Roblox-DeployHistory-Updates/android-runner/releases/download/$TAG"
+          BASE_APK=/tmp/rbx/base.apk
+          X64_APK=/tmp/rbx/split_config.x86_64.apk
+          curl -fL --retry 3 --retry-delay 5 --max-time 600 -o "$BASE_APK" \
+            "$BASE_URL/com.roblox.client-$TAG.apk"
+          curl -fL --retry 3 --retry-delay 5 --max-time 600 -o "$X64_APK" \
+            "$BASE_URL/com.roblox.client-config.x86_64-$TAG.apk"
+          ls -l "$BASE_APK" "$X64_APK"
+
+          unzip -l "$BASE_APK" | grep -q 'AndroidManifest.xml' || { echo "base APK looks wrong"; exit 1; }
+          unzip -l "$X64_APK" | grep -q 'lib/x86_64/libroblox.so' || { echo "x86_64 split has no libroblox.so"; exit 1; }
+
+          adb -s localhost:5555 install-multiple -r -g "$BASE_APK" "$X64_APK"
+          echo "--- installed ---"
+          adb -s localhost:5555 shell pm path com.roblox.client | tr -d '\r'
+          adb -s localhost:5555 shell dumpsys package com.roblox.client | tr -d '\r' \
+            | grep -m2 -E 'primaryCpuAbi|versionName' || true
+
+      - name: Tune Roblox (low graphics, frame cap)
+        run: |
+          set -u
+          # All on Roblox's 2026 allowlist of local settings: quality 1, no MSAA,
+          # low textures, no grass/voxels, OpenGL renderer, no DPI scaling.
+          FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"0","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","DFIntCSGLevelOfDetailSwitchingDistance":"50","DFIntCSGLevelOfDetailSwitchingDistanceL12":"50","DFIntCSGLevelOfDetailSwitchingDistanceL23":"100","DFIntCSGLevelOfDetailSwitchingDistanceL34":"150","FFlagDebugGraphicsPreferOpenGL":"True","DFFlagDisableDPIScale":"True"}'
+          printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
+
+          adb -s localhost:5555 root >/dev/null 2>&1 || true
+          sleep 3
+          adb connect localhost:5555 >/dev/null 2>&1 || true
+          adb -s localhost:5555 shell 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
+          if adb -s localhost:5555 push /tmp/ClientAppSettings.json \
+              /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json >/dev/null 2>&1; then
+            echo "FLAGS: low graphics flags installed next to the client"
+          else
+            adb -s localhost:5555 push /tmp/ClientAppSettings.json /data/local/tmp/ClientAppSettings.json >/dev/null 2>&1 || true
+            echo "FLAGS: app dir not writable, copied to /data/local/tmp"
+          fi
+
+          # First launch creates Roblox's settings file. Then close it, raise its
+          # frame cap in that file, and go back to the home screen.
+          adb -s localhost:5555 shell am start \
+            -a android.intent.action.MAIN \
+            -c android.intent.category.LAUNCHER \
+            -p com.roblox.client 2>&1 | tail -n 2 || true
+          RBPID=""
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            sleep 2
+            RBPID=$(adb -s localhost:5555 shell pidof com.roblox.client 2>/dev/null | tr -d '\r' || true)
+            [ -n "$RBPID" ] && break
+          done
+          echo "Roblox pid after first launch: ${RBPID:-none}"
+          sleep 6
+          adb -s localhost:5555 shell am force-stop com.roblox.client || true
+          sleep 2
+
+          GBS=$(adb -s localhost:5555 shell "find /data/data/com.roblox.client -name 'GlobalBasicSettings*.xml' 2>/dev/null | head -n1" 2>/dev/null | tr -d '\r' || true)
+          if [ -n "$GBS" ]; then
+            OWN=$(adb -s localhost:5555 shell "stat -c '%u:%g' '$GBS'" 2>/dev/null | tr -d '\r' || true)
+            if adb -s localhost:5555 pull "$GBS" /tmp/gbs.xml >/dev/null 2>&1 && grep -q 'FramerateCap' /tmp/gbs.xml; then
+              perl -pi -e 's#(<int name="FramerateCap">)[0-9]+(</int>)#${1}'"${FPS:-60}"'${2}#' /tmp/gbs.xml
+              if adb -s localhost:5555 push /tmp/gbs.xml "$GBS" >/dev/null 2>&1; then
+                adb -s localhost:5555 shell "chown ${OWN:-1000:1000} '$GBS'; chmod 660 '$GBS'; restorecon '$GBS'" >/dev/null 2>&1 || true
+                echo "FPS CAP: $(grep -o 'FramerateCap">[0-9]*' /tmp/gbs.xml | tail -n1) written to $GBS (asked for ${FPS:-60})"
+              else
+                echo "FPS CAP: could not write $GBS, Roblox keeps its own cap"
+              fi
+            else
+              echo "FPS CAP: $GBS has no FramerateCap line, left alone"
+            fi
+          else
+            echo "FPS CAP: no GlobalBasicSettings xml yet, Roblox keeps its default cap"
+          fi
+
+          adb -s localhost:5555 shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+          echo "--- recent Roblox / crash lines ---"
+          adb -s localhost:5555 logcat -d 2>/dev/null | grep -iE 'roblox|AndroidRuntime|FATAL EXCEPTION' | tail -n 15 || true
+
+      - name: Start stream and public link
+        run: |
+          set -u
+          for f in scripts/apps.json scripts/keyd.js scripts/keys.js scripts/launcher.js scripts/proxy.js scripts/icons/roblox.png; do
+            if [ ! -f "$f" ]; then echo "MISSING FILE: $f"; exit 1; fi
+          done
+
+          # The page selector shows only Roblox for this workflow.
+          APPS_JSON=$(node -e '
+            const fs = require("fs");
+            const apps = require("./scripts/apps.json").filter((g) => g.id === "roblox");
+            const logo = (file) => {
+              try {
+                const buf = fs.readFileSync("scripts/icons/" + file);
+                return "data:image/png;base64," + buf.toString("base64");
+              } catch (e) { return ""; }
+            };
+            console.log(JSON.stringify(apps.map((g) => ({
+              id: g.id, kind: g.kind || "app", name: g.name, package: g.package || "",
+              url: g.url || "", tagline: g.tagline || "", note: g.note || "",
+              color: g.color || "#8b5cf6", icon: g.icon ? logo(g.icon) : "", iconPad: g.iconPad || ""
+            }))));
+          ')
+          APP_PACKAGES="com.roblox.client"
+
+          # ws-scrcpy has no prebuilt web client, so build it here.
+          for attempt in 1 2 3; do
+            git clone --depth 1 https://github.com/NetrisTV/ws-scrcpy.git client && break
+            echo "ws-scrcpy clone attempt $attempt failed"
+            rm -rf client
+            sleep 10
+          done
+          if [ ! -f client/package.json ]; then echo "could not clone ws-scrcpy"; exit 1; fi
+
+          export FPS="${FPS:-60}"
+          export VIDEO_BITRATE="${VIDEO_BITRATE:-3000000}"
+          for f in MsePlayer WebCodecsPlayer; do
+            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\([^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 1, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
+              "client/src/app/player/$f.ts"
+          done
+          if grep -q "bitrate: $VIDEO_BITRATE" client/src/app/player/MsePlayer.ts \
+            && grep -q "bitrate: $VIDEO_BITRATE" client/src/app/player/WebCodecsPlayer.ts \
+            && grep -q "maxFps: $FPS" client/src/app/player/WebCodecsPlayer.ts; then
+            echo "STREAM TUNED: ${FPS}fps / $(( VIDEO_BITRATE / 1000000 ))Mbps / ${DEV_W:-640}x${DEV_H:-360} (MSE + WebCodecs)"
+          else
+            echo "STREAM TUNE MISSED, player will use ws-scrcpy defaults"
+          fi
+
+          # Keep only ~2 decoded frames queued instead of the default 100 ms.
+          perl -0pi -e 's/const maxStored = this\.videoSettings\.maxFps \/ 10; \/\/ for 100ms/const maxStored = Math.max(2, Math.round(this.videoSettings.maxFps \/ 30));/' \
+            client/src/app/player/BaseCanvasBasedPlayer.ts
+          grep -q 'maxFps / 30' client/src/app/player/BaseCanvasBasedPlayer.ts \
+            && echo "LATENCY: decode queue trimmed from 100ms to about 33ms" \
+            || echo "LATENCY PATCH MISSED, player still buffers 100ms of video"
+
+          ( cd client && npm install --omit=optional --no-audit --no-fund && npm run dist ) > /tmp/ws-build.log 2>&1 || true
+          if [ -f client/dist/public/index.html ]; then
+            echo "web client built"
+            if grep -rq "$VIDEO_BITRATE" client/dist/public --include='*.js'; then
+              echo "STREAM SETTINGS IN THE PAGE: $VIDEO_BITRATE bit/s"
+            else
+              echo "STREAM SETTINGS NOT IN THE PAGE, picture may be pixelated"
+            fi
+          else
+            echo "WEB CLIENT BUILD FAILED"
+            tail -n 40 /tmp/ws-build.log
+            exit 1
+          fi
+
+          cp scripts/keyd.js /tmp/keyd.js
+          cp scripts/keys.js /tmp/keys.body.js
+          cp scripts/launcher.js /tmp/launcher.js
+          cp scripts/proxy.js /tmp/proxy.js
+          printf 'server:\n  - secure: false\n    port: 8002\n' > /tmp/ws-config.yml
+
+          ( while true; do ( cd client/dist && WS_SCRCPY_CONFIG=/tmp/ws-config.yml node index.js ); echo "ws-scrcpy exited ($?), restarting"; sleep 2; done ) > /tmp/ws.log 2>&1 &
+          ( while true; do DEV_W="${DEV_W:-640}" DEV_H="${DEV_H:-360}" JUMP_X="" JUMP_Y="" APP_PACKAGES="$APP_PACKAGES" node /tmp/keyd.js; echo "keyd exited ($?), restarting"; sleep 2; done ) > /tmp/keyd.log 2>&1 &
+          ( while true; do node /tmp/proxy.js; echo "proxy exited ($?), restarting"; sleep 2; done ) > /tmp/proxy.log 2>&1 &
+          sleep 4
+
+          BRIDGE_OK=0
+          for i in 1 2 3 4 5; do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 \
+              && curl -fsS http://127.0.0.1:8000/apps >/dev/null 2>&1; then
+              BRIDGE_OK=1
+              break
+            fi
+            sleep 3
+          done
+          if [ "$BRIDGE_OK" != "1" ]; then
+            echo "BRIDGE FAILED: proxy or keyd is not ready on port 8000"
+            tail -n 20 /tmp/proxy.log /tmp/keyd.log /tmp/ws.log 2>/dev/null || true
+            exit 1
+          fi
+          echo "BRIDGE HEALTH: ok (proxy + keyd responding on 8000)"
+
+          ARCH=$(uname -m)
+          case "$ARCH" in
+            x86_64|amd64) CF_ARCH=amd64 ;;
+            aarch64|arm64) CF_ARCH=arm64 ;;
+            *) CF_ARCH=amd64 ;;
+          esac
+          curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o /tmp/cloudflared \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$CF_ARCH"
+          chmod +x /tmp/cloudflared
+
+          TUNNEL_RE='https://[A-Za-z0-9._-]+\.(trycloudflare\.com|srv\.us|pinggy\.link)'
+          if [ ! -f "$HOME/.ssh/wavey_tunnel" ]; then
+            mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+            ssh-keygen -t ed25519 -N '' -C wavey-cloud -f "$HOME/.ssh/wavey_tunnel" >/dev/null 2>&1 || true
+          fi
+          quick_tunnel() {
+            : > "$2"
+            for attempt in 1 2 3; do
+              /tmp/cloudflared tunnel --protocol http2 --url "http://127.0.0.1:$1" \
+                --no-autoupdate > "$2" 2>&1 &
+              CF_PID=$!
+              for _ in 1 2 3 4 5 6 7 8; do
+                sleep 5
+                if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
+                  return 0
+                fi
+                grep -qE '429|Tunnelstore request failed' "$2" && break
+              done
+              kill "$CF_PID" 2>/dev/null || true
+              echo "cloudflared attempt $attempt gave no URL" >&2
+              sleep 10
+            done
+            SLOT=$(( $1 - 7999 ))
+            ssh -i "$HOME/.ssh/wavey_tunnel" -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ServerAliveInterval=30 \
+              -R "$SLOT:127.0.0.1:$1" srv.us > "$2" 2>&1 &
+            SSHPID=$!
+            for _ in 1 2 3 4 5 6 7 8 9; do
+              sleep 5
+              if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
+                return 0
+              fi
+            done
+            kill "$SSHPID" 2>/dev/null || true
+            echo "srv.us gave no URL" >&2
+            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+              -p 443 -R0:127.0.0.1:"$1" a.pinggy.io > "$2" 2>&1 &
+            SSHPID=$!
+            for _ in 1 2 3 4 5 6 7 8 9; do
+              sleep 5
+              if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
+                return 0
+              fi
+            done
+            kill "$SSHPID" 2>/dev/null || true
+            echo "pinggy gave no URL" >&2
+            return 0
+          }
+
+          URL=$(quick_tunnel 8000 /tmp/tunnel.log)
+          if [ -z "$URL" ]; then
+            echo "TUNNEL FAILED: no public URL from cloudflared, srv.us or pinggy"
+            sed -E 's#https?://[^[:space:]"<>]+#<link hidden>#g' /tmp/tunnel.log 2>/dev/null | tail -n 20 || true
+            exit 1
+          fi
+          URL="${URL%/}"
+
+          TUNNEL_OK=0
+          for i in $(seq 1 60); do
+            if curl -fsS --max-time 10 "$URL/health" >/dev/null 2>&1 \
+              && curl -fsS --max-time 10 "$URL/" >/dev/null 2>&1; then
+              TUNNEL_OK=1
+              echo "TUNNEL: public link answers (attempt $i)"
+              break
+            fi
+            echo "TUNNEL: public link not ready yet (attempt $i)"
+            sleep 5
+          done
+          if [ "$TUNNEL_OK" != "1" ]; then
+            echo "TUNNEL FAILED: public link did not answer after 5 minutes"
+            exit 1
+          fi
+
+          KURL="$URL"
+          HOST="${URL#https://}"
+          PAGE=client/dist/public/index.html
+          { echo "window.__KEYURL='$KURL'; window.__DEVW=${DEV_W:-640}; window.__DEVH=${DEV_H:-360};"; cat /tmp/keys.body.js; } > client/dist/public/keys.js
+          cp /tmp/launcher.js client/dist/public/launcher.js
+          printf 'window.__APPS=%s;\n' "$APPS_JSON" > client/dist/public/apps.js
+          for f in keys.js apps.js launcher.js; do
+            grep -q "src=\"$f\"" "$PAGE" \
+              || perl -0pi -e "s#</body>#<script src=\"$f\"></script></body>#" "$PAGE"
+            grep -q "src=\"$f\"" "$PAGE" \
+              || echo "<script src=\"$f\"></script>" >> "$PAGE"
+          done
+
+          SERIAL=$(adb devices | awk 'NR==2 && $2=="device" {print $1}')
+          [ -n "$SERIAL" ] || SERIAL="localhost:5555"
+          echo "ADB serial: $SERIAL"
+
+          WS=$(HOST="$HOST" SERIAL="$SERIAL" python3 - <<'PY'
+          import os, urllib.parse
+          host, serial = os.environ["HOST"], os.environ["SERIAL"]
+          inner = "wss://%s/?action=proxy-adb&remote=tcp%%3A8886&udid=%s" % (host, urllib.parse.quote(serial, safe=""))
+          print(urllib.parse.quote(inner, safe=""))
+          PY
+          )
+          ENC_SERIAL=$(SERIAL="$SERIAL" python3 -c 'import os,urllib.parse;print(urllib.parse.quote(os.environ["SERIAL"],safe=""))')
+          STREAM="https://${HOST}/#!action=stream&udid=${ENC_SERIAL}&player=webcodecs&maxFps=${FPS}&bitrate=${VIDEO_BITRATE}&iFrameInterval=1&captureKeyboard=true&ws=${WS}"
+
+          # The link is a live phone with your Roblox account, so keep it out of
+          # the job log. It goes only to the run's Summary page. add-mask makes
+          # sure no later command prints it by accident.
+          echo "::add-mask::$URL"
+          echo "::add-mask::$STREAM"
+          {
+            echo "## Roblox is ready"
+            echo ""
+            echo "Open this link in Chrome:"
+            echo ""
+            echo "$STREAM"
+            echo ""
+            echo "Tap the Roblox tile on the page, then log in and play."
+            echo "WASD moves, Space jumps, mouse clicks are taps, typing goes to chat."
+            echo ""
+            echo "The link is private to this run. It stops working when this job ends or you cancel the run."
+            echo "Press End in the page or cancel the run in Actions when you are done."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          adb -s localhost:5555 shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+          echo "READY: open the link shown on this run's Summary page"
+          sleep 20000
