@@ -89,6 +89,7 @@ jobs:
             exit 1
           fi
           AVD_HOME="$(dirname "$FOUND_INI")"
+          echo "ANDROID_AVD_HOME=$AVD_HOME" >> "$GITHUB_ENV"
           echo "AVD_HOME=$AVD_HOME" >> "$GITHUB_ENV"
           AVD_DIR="$AVD_HOME/cloudphone.avd"
           echo "AVD_DIR=$AVD_DIR"
