@@ -43,12 +43,17 @@ jobs:
 
       - name: Enable KVM
         run: |
-          set -u
+          set -e
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
+          # The udev trigger does not always apply to the already-created node,
+          # so chmod it directly. Also add the runner user to the kvm group.
+          sudo chmod 666 /dev/kvm
+          sudo usermod -aG kvm "$USER" 2>/dev/null || true
           ls -l /dev/kvm
-          /usr/local/lib/android/sdk/emulator/emulator -accel-check 2>&1 | head -5 || true
+          echo "--- accel check (must report KVM usable) ---"
+          /usr/local/lib/android/sdk/emulator/emulator -accel-check
 
       - name: Install system image and create AVD
         run: |
@@ -81,22 +86,47 @@ jobs:
           set -u
           export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
           export PATH="$ANDROID_SDK_ROOT/platform-tools:$ANDROID_SDK_ROOT/emulator:$PATH"
+          adb start-server >/dev/null 2>&1 || true
           # disable animations in the image later; boot now
           emulator -avd cloudphone -no-window -no-boot-anim -gpu swiftshader_indirect \
-            -accel on -memory 4096 -cores 4 -no-snapshot -noaudio \
+            -accel on -memory 3072 -cores 4 -no-snapshot -noaudio -skip-adb-auth \
+            -port 5554 \
             >/tmp/emulator.log 2>&1 &
-          echo "emulator pid: $!"
+          EPID=$!
+          echo "emulator pid: $EPID"
           BOOTED=0
           for i in $(seq 1 120); do
-            adb devices 2>/dev/null | grep -q "emulator.*device" && { BOOTED=1; echo "adb device seen at attempt $i"; break; }
+            if ! kill -0 "$EPID" 2>/dev/null; then
+              echo "EMULATOR PROCESS DIED at attempt $i"
+              tail -n 60 /tmp/emulator.log
+              exit 1
+            fi
+            if adb devices 2>/dev/null | grep -q "emulator.*device"; then
+              BOOTED=1
+              echo "adb device seen at attempt $i"
+              break
+            fi
+            if [ $((i % 6)) -eq 0 ]; then
+              echo "still waiting for adb... attempt $i/120"
+              tail -n 5 /tmp/emulator.log
+            fi
             sleep 5
           done
-          if [ "$BOOTED" != "1" ]; then echo "NO ADB DEVICE"; tail -n 40 /tmp/emulator.log; exit 1; fi
+          if [ "$BOOTED" != "1" ]; then
+            echo "NO ADB DEVICE after 10 min"
+            tail -n 60 /tmp/emulator.log
+            exit 1
+          fi
           # wait for boot_completed
+          echo "waiting for boot_completed..."
           for i in $(seq 1 60); do
-            adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1 && { echo "booted"; break; }
+            if adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
+              echo "booted at attempt $i"
+              break
+            fi
             sleep 5
           done
+          echo "boot_completed=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
           # tune
           for k in window_animation_scale transition_animation_scale animator_duration_scale; do
             adb shell settings put global "$k" 0 2>/dev/null || true
