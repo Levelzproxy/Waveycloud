@@ -87,11 +87,19 @@ jobs:
           curl -fsSL -o /tmp/novnc.tar.gz https://github.com/novnc/noVNC/archive/refs/heads/master.tar.gz
           rm -rf /tmp/novnc && mkdir -p /tmp/novnc
           tar -xzf /tmp/novnc.tar.gz -C /tmp/novnc --strip-components=1
-          brew install websockify cloudflared
-          nohup websockify --web /tmp/novnc 6080 localhost:5900 > /tmp/ws.log 2>&1 &
+          # websockify is not a Homebrew formula. Install it with pip in a venv.
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip -q install --upgrade pip websockify
+          /tmp/venv/bin/websockify --help > /dev/null
+          # cloudflared: download the arm64 macOS binary directly.
+          curl -fsSL --retry 3 -o /tmp/cloudflared.tgz https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz
+          tar -xzf /tmp/cloudflared.tgz -C /tmp
+          chmod +x /tmp/cloudflared
+          /tmp/cloudflared --version
+          nohup /tmp/venv/bin/websockify --web /tmp/novnc 6080 localhost:5900 > /tmp/ws.log 2>&1 &
           sleep 4
           if curl -fsS -o /dev/null http://localhost:6080/vnc.html; then echo "noVNC local OK"; else echo "WARNING: noVNC not responding"; cat /tmp/ws.log; fi
-          nohup cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /tmp/cf.log 2>&1 &
+          nohup /tmp/cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /tmp/cf.log 2>&1 &
           URL=""
           for i in $(seq 1 45); do
             URL=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
