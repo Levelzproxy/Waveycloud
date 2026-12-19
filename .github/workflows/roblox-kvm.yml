@@ -86,7 +86,7 @@ jobs:
           set -u
           export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
           export PATH="$ANDROID_SDK_ROOT/platform-tools:$ANDROID_SDK_ROOT/emulator:$PATH"
-          adb start-server >/dev/null 2>&1 || true
+          timeout 15 adb start-server >/dev/null 2>&1 || true
           # disable animations in the image later; boot now
           emulator -avd cloudphone -no-window -no-boot-anim -gpu swiftshader_indirect \
             -accel on -memory 3072 -cores 4 -no-snapshot -noaudio -skip-adb-auth \
@@ -101,7 +101,7 @@ jobs:
               tail -n 60 /tmp/emulator.log
               exit 1
             fi
-            if adb devices 2>/dev/null | grep -q "emulator.*device"; then
+            if timeout 15 adb devices 2>/dev/null | grep -q "emulator.*device"; then
               BOOTED=1
               echo "adb device seen at attempt $i"
               break
@@ -120,13 +120,13 @@ jobs:
           # wait for boot_completed
           echo "waiting for boot_completed..."
           for i in $(seq 1 60); do
-            if adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
+            if timeout 15 adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
               echo "booted at attempt $i"
               break
             fi
             sleep 5
           done
-          echo "boot_completed=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+          echo "boot_completed=$(timeout 15 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
           # tune
           for k in window_animation_scale transition_animation_scale animator_duration_scale; do
             adb shell settings put global "$k" 0 2>/dev/null || true
