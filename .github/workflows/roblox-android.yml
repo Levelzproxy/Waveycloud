@@ -332,226 +332,80 @@ jobs:
       - name: Start stream and public link
         run: |
           set -u
-          for f in scripts/apps.json scripts/keyd.js scripts/keys.js scripts/launcher.js scripts/proxy.js scripts/icons/roblox.png; do
-            if [ ! -f "$f" ]; then echo "MISSING FILE: $f"; exit 1; fi
-          done
+          RES="${RES_INPUT:-640x360}"
+          W="${RES%x*}"
+          H="${RES#*x}"
+          case "$W$H" in ''|*[!0-9]*) W=640; H=360; RES=640x360 ;; esac
 
-          # The page selector shows only Roblox for this workflow.
-          APPS_JSON=$(node -e '
-            const fs = require("fs");
-            const apps = require("./scripts/apps.json").filter((g) => g.id === "roblox");
-            const logo = (file) => {
-              try {
-                const buf = fs.readFileSync("scripts/icons/" + file);
-                return "data:image/png;base64," + buf.toString("base64");
-              } catch (e) { return ""; }
-            };
-            console.log(JSON.stringify(apps.map((g) => ({
-              id: g.id, kind: g.kind || "app", name: g.name, package: g.package || "",
-              url: g.url || "", tagline: g.tagline || "", note: g.note || "",
-              color: g.color || "#8b5cf6", icon: g.icon ? logo(g.icon) : "", iconPad: g.iconPad || ""
-            }))));
-          ')
-          APP_PACKAGES="com.roblox.client"
+          # Make sure an adb device is available.
+          adb connect localhost:5555 >/dev/null 2>&1 || true
+          SERIAL=$(adb devices | awk 'NR==2 && $2=="device" {print $1}')
+          [ -n "$SERIAL" ] || SERIAL="localhost:5555"
+          echo "ADB serial: $SERIAL"
 
-          # ws-scrcpy has no prebuilt web client, so build it here.
-          for attempt in 1 2 3; do
-            git clone --depth 1 https://github.com/NetrisTV/ws-scrcpy.git client && break
-            echo "ws-scrcpy clone attempt $attempt failed"
-            rm -rf client
-            sleep 10
-          done
-          if [ ! -f client/package.json ]; then echo "could not clone ws-scrcpy"; exit 1; fi
-
-          export FPS="${FPS:-60}"
-          export VIDEO_BITRATE="${VIDEO_BITRATE:-3000000}"
-          for f in MsePlayer WebCodecsPlayer; do
-            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\([^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 1, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
-              "client/src/app/player/$f.ts"
-          done
-          if grep -q "bitrate: $VIDEO_BITRATE" client/src/app/player/MsePlayer.ts \
-            && grep -q "bitrate: $VIDEO_BITRATE" client/src/app/player/WebCodecsPlayer.ts \
-            && grep -q "maxFps: $FPS" client/src/app/player/WebCodecsPlayer.ts; then
-            echo "STREAM TUNED: ${FPS}fps / $(( VIDEO_BITRATE / 1000000 ))Mbps / ${DEV_W:-640}x${DEV_H:-360} (MSE + WebCodecs)"
-          else
-            echo "STREAM TUNE MISSED, player will use ws-scrcpy defaults"
+          # Install cloudflared for the public tunnel.
+          if ! command -v cloudflared >/dev/null 2>&1; then
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+            chmod +x /tmp/cloudflared
+            sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
           fi
 
-          # Keep only ~2 decoded frames queued instead of the default 100 ms.
-          perl -0pi -e 's/const maxStored = this\.videoSettings\.maxFps \/ 10; \/\/ for 100ms/const maxStored = Math.max(2, Math.round(this.videoSettings.maxFps \/ 30));/' \
-            client/src/app/player/BaseCanvasBasedPlayer.ts
-          grep -q 'maxFps / 30' client/src/app/player/BaseCanvasBasedPlayer.ts \
-            && echo "LATENCY: decode queue trimmed from 100ms to about 33ms" \
-            || echo "LATENCY PATCH MISSED, player still buffers 100ms of video"
+          # Stream the whole Android screen with serve-avd (screenrecord + WebCodecs,
+          # with an MJPEG fallback). It is simpler and more reliable than ws-scrcpy.
+          npx --yes serve-avd "$SERIAL" --host 0.0.0.0 --port 8000 --bit-rate 12 --size "${W}x${H}" >/tmp/serve-avd.log 2>&1 &
+          SERVE_PID=$!
+          echo "serve-avd pid: $SERVE_PID"
 
-          ( cd client && npm install --omit=optional --no-audit --no-fund && npm run dist ) > /tmp/ws-build.log 2>&1 || true
-          if [ -f client/dist/public/index.html ]; then
-            echo "web client built"
-            if grep -rq "$VIDEO_BITRATE" client/dist/public --include='*.js'; then
-              echo "STREAM SETTINGS IN THE PAGE: $VIDEO_BITRATE bit/s"
-            else
-              echo "STREAM SETTINGS NOT IN THE PAGE, picture may be pixelated"
-            fi
-          else
-            echo "WEB CLIENT BUILD FAILED"
-            tail -n 40 /tmp/ws-build.log
-            exit 1
-          fi
-
-          cp scripts/keyd.js /tmp/keyd.js
-          cp scripts/keys.js /tmp/keys.body.js
-          cp scripts/launcher.js /tmp/launcher.js
-          cp scripts/proxy.js /tmp/proxy.js
-          printf 'server:\n  - secure: false\n    port: 8002\n' > /tmp/ws-config.yml
-
-          ( while true; do ( cd client/dist && WS_SCRCPY_CONFIG=/tmp/ws-config.yml node index.js ); echo "ws-scrcpy exited ($?), restarting"; sleep 2; done ) > /tmp/ws.log 2>&1 &
-          ( while true; do DEV_W="${DEV_W:-640}" DEV_H="${DEV_H:-360}" JUMP_X="" JUMP_Y="" APP_PACKAGES="$APP_PACKAGES" node /tmp/keyd.js; echo "keyd exited ($?), restarting"; sleep 2; done ) > /tmp/keyd.log 2>&1 &
-          ( while true; do node /tmp/proxy.js; echo "proxy exited ($?), restarting"; sleep 2; done ) > /tmp/proxy.log 2>&1 &
-          sleep 4
-
-          BRIDGE_OK=0
-          for i in 1 2 3 4 5; do
-            if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 \
-              && curl -fsS http://127.0.0.1:8000/apps >/dev/null 2>&1; then
-              BRIDGE_OK=1
+          for i in $(seq 1 60); do
+            if curl -fsS --max-time 5 http://127.0.0.1:8000/ >/dev/null 2>&1; then
+              echo "STREAM: local UI is ready (attempt $i)"
               break
             fi
-            sleep 3
+            echo "STREAM: waiting for local UI (attempt $i)"
+            sleep 2
           done
-          if [ "$BRIDGE_OK" != "1" ]; then
-            echo "BRIDGE FAILED: proxy or keyd is not ready on port 8000"
-            tail -n 20 /tmp/proxy.log /tmp/keyd.log /tmp/ws.log 2>/dev/null || true
-            exit 1
-          fi
-          echo "BRIDGE HEALTH: ok (proxy + keyd responding on 8000)"
 
-          ARCH=$(uname -m)
-          case "$ARCH" in
-            x86_64|amd64) CF_ARCH=amd64 ;;
-            aarch64|arm64) CF_ARCH=arm64 ;;
-            *) CF_ARCH=amd64 ;;
-          esac
-          curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o /tmp/cloudflared \
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$CF_ARCH"
-          chmod +x /tmp/cloudflared
-
-          TUNNEL_RE='https://[A-Za-z0-9._-]+\.(trycloudflare\.com|srv\.us|pinggy\.link)'
-          if [ ! -f "$HOME/.ssh/wavey_tunnel" ]; then
-            mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
-            ssh-keygen -t ed25519 -N '' -C wavey-cloud -f "$HOME/.ssh/wavey_tunnel" >/dev/null 2>&1 || true
-          fi
-          quick_tunnel() {
-            : > "$2"
-            for attempt in 1 2 3; do
-              /tmp/cloudflared tunnel --protocol http2 --url "http://127.0.0.1:$1" \
-                --no-autoupdate > "$2" 2>&1 &
-              CF_PID=$!
-              for _ in 1 2 3 4 5 6 7 8; do
-                sleep 5
-                if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
-                  return 0
-                fi
-                grep -qE '429|Tunnelstore request failed' "$2" && break
-              done
-              kill "$CF_PID" 2>/dev/null || true
-              echo "cloudflared attempt $attempt gave no URL" >&2
-              sleep 10
-            done
-            SLOT=$(( $1 - 7999 ))
-            ssh -i "$HOME/.ssh/wavey_tunnel" -o StrictHostKeyChecking=no \
-              -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ServerAliveInterval=30 \
-              -R "$SLOT:127.0.0.1:$1" srv.us > "$2" 2>&1 &
-            SSHPID=$!
-            for _ in 1 2 3 4 5 6 7 8 9; do
-              sleep 5
-              if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
-                return 0
-              fi
-            done
-            kill "$SSHPID" 2>/dev/null || true
-            echo "srv.us gave no URL" >&2
-            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-              -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
-              -p 443 -R0:127.0.0.1:"$1" a.pinggy.io > "$2" 2>&1 &
-            SSHPID=$!
-            for _ in 1 2 3 4 5 6 7 8 9; do
-              sleep 5
-              if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
-                return 0
-              fi
-            done
-            kill "$SSHPID" 2>/dev/null || true
-            echo "pinggy gave no URL" >&2
-            return 0
-          }
-
-          URL=$(quick_tunnel 8000 /tmp/tunnel.log)
+          # Start a public tunnel to port 8000.
+          cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate > /tmp/tunnel.log 2>&1 &
+          TUNNEL_PID=$!
+          URL=""
+          for i in $(seq 1 60); do
+            URL=$(grep -oE 'https://[-a-z0-9]+\.trycloudflare\.com' /tmp/tunnel.log | head -n1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
           if [ -z "$URL" ]; then
-            echo "TUNNEL FAILED: no public URL from cloudflared, srv.us or pinggy"
-            sed -E 's#https?://[^[:space:]"<>]+#<link hidden>#g' /tmp/tunnel.log 2>/dev/null | tail -n 20 || true
+            echo "TUNNEL FAILED: no public URL"
+            echo "--- tunnel log ---"
+            tail -n 40 /tmp/tunnel.log
             exit 1
           fi
           URL="${URL%/}"
+          echo "PUBLIC URL: $URL"
 
-          TUNNEL_OK=0
+          # Wait until the public URL answers.
           for i in $(seq 1 60); do
-            if curl -fsS --max-time 10 "$URL/health" >/dev/null 2>&1 \
-              && curl -fsS --max-time 10 "$URL/" >/dev/null 2>&1; then
-              TUNNEL_OK=1
+            if curl -fsS --max-time 10 "$URL/" >/dev/null 2>&1; then
               echo "TUNNEL: public link answers (attempt $i)"
               break
             fi
             echo "TUNNEL: public link not ready yet (attempt $i)"
             sleep 5
           done
-          if [ "$TUNNEL_OK" != "1" ]; then
-            echo "TUNNEL FAILED: public link did not answer after 5 minutes"
-            exit 1
-          fi
 
-          KURL="$URL"
-          HOST="${URL#https://}"
-          PAGE=client/dist/public/index.html
-          { echo "window.__KEYURL='$KURL'; window.__DEVW=${DEV_W:-640}; window.__DEVH=${DEV_H:-360};"; cat /tmp/keys.body.js; } > client/dist/public/keys.js
-          cp /tmp/launcher.js client/dist/public/launcher.js
-          printf 'window.__APPS=%s;\n' "$APPS_JSON" > client/dist/public/apps.js
-          for f in keys.js apps.js launcher.js; do
-            grep -q "src=\"$f\"" "$PAGE" \
-              || perl -0pi -e "s#</body>#<script src=\"$f\"></script></body>#" "$PAGE"
-            grep -q "src=\"$f\"" "$PAGE" \
-              || echo "<script src=\"$f\"></script>" >> "$PAGE"
-          done
-
-          SERIAL=$(adb devices | awk 'NR==2 && $2=="device" {print $1}')
-          [ -n "$SERIAL" ] || SERIAL="localhost:5555"
-          echo "ADB serial: $SERIAL"
-
-          WS=$(HOST="$HOST" SERIAL="$SERIAL" python3 - <<'PY'
-          import os, urllib.parse
-          host, serial = os.environ["HOST"], os.environ["SERIAL"]
-          inner = "wss://%s/?action=proxy-adb&remote=tcp%%3A8886&udid=%s" % (host, urllib.parse.quote(serial, safe=""))
-          print(urllib.parse.quote(inner, safe=""))
-          PY
-          )
-          ENC_SERIAL=$(SERIAL="$SERIAL" python3 -c 'import os,urllib.parse;print(urllib.parse.quote(os.environ["SERIAL"],safe=""))')
-          STREAM="https://${HOST}/#!action=stream&udid=${ENC_SERIAL}&player=webcodecs&maxFps=${FPS}&bitrate=${VIDEO_BITRATE}&iFrameInterval=1&captureKeyboard=true&ws=${WS}"
-
-          # Print the link in the job log and in the run Summary so it is easy to find.
           {
-
-            echo "## Roblox is ready"
+            echo "## Android is ready"
             echo ""
             echo "Open this link in Chrome:"
             echo ""
-            echo "$STREAM"
+            echo "$URL"
             echo ""
-            echo "Tap the Roblox tile on the page, then log in and play."
+            echo "Tap the Roblox tile on the phone screen, then log in and play."
             echo "WASD moves, Space jumps, mouse clicks are taps, typing goes to chat."
             echo ""
-            echo "The link is private to this run. It stops working when this job ends or you cancel the run."
-            echo "Press End in the page or cancel the run in Actions when you are done."
+            echo "The link stops working when this job ends or you cancel the run."
           } >> "$GITHUB_STEP_SUMMARY"
 
-          adb -s localhost:5555 shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
-          echo "READY: $STREAM"
+          adb -s "$SERIAL" shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+          echo "READY: $URL"
           sleep 20000
