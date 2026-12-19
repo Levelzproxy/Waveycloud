@@ -52,8 +52,8 @@ jobs:
           sudo chmod 666 /dev/kvm
           sudo usermod -aG kvm "$USER" 2>/dev/null || true
           ls -l /dev/kvm
-          echo "--- accel check (must report KVM usable) ---"
-          /usr/local/lib/android/sdk/emulator/emulator -accel-check
+          # /dev/kvm must be readable+writable by this job; if not, stop here.
+          test -r /dev/kvm && test -w /dev/kvm && echo "KVM device accessible" || { echo "KVM NOT ACCESSIBLE"; exit 1; }
 
       - name: Install system image and create AVD
         run: |
@@ -65,6 +65,10 @@ jobs:
           IMG="system-images;android-${API};google_apis;x86_64"
           echo "system image: $IMG"
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          # The runner image ships the SDK but not the emulator binary, so install it.
+          sdkmanager "emulator" "platforms;android-${API}"
+          echo "--- accel check (must report KVM usable) ---"
+          "$ANDROID_SDK_ROOT/emulator/emulator" -accel-check
           sdkmanager "$IMG"
           # AVD with chosen resolution
           RES="${RES_INPUT:-640x360}"
