@@ -3,6 +3,14 @@
 # shared with the browser through built-in Screen Sharing (VNC) -> noVNC ->
 # cloudflared quick tunnel.
 #
+# Speed matters a lot on a virtual GPU with no real graphics card:
+#   - the display is switched to the smallest readable resolution, because
+#     every pixel has to be rendered AND sent over the tunnel;
+#   - Roblox is forced to its cheapest graphics preset (allowlisted fast
+#     flags) and its settings file is set to graphics quality 1;
+#   - noVNC uses low quality JPEG and maximum compression to keep the
+#     tunnel queue empty (an empty queue means input arrives at once).
+#
 # Run: Actions tab -> "roblox-mac" -> Run workflow. Open WEB_URL from the log.
 # Stop: Cancel the run. The job dies with the runner.
 
@@ -65,6 +73,9 @@ jobs:
           sudo -u "$VNC_USER" defaults write com.apple.screensaver askForPassword -int 0 2>/dev/null || true
           sudo -u "$VNC_USER" defaults write com.apple.screensaver idleTime -int 0 2>/dev/null || true
           sudo pmset -a sleep 0 displaysleep 0 || true
+          # Free CPU: stop Spotlight indexing and desktop effects that cost
+          # frames on a virtual GPU.
+          sudo mdutil -a -i off 2>/dev/null || true
           sudo "$KICK" -configure -allowAccessFor -allUsers -privs -all
           # No legacy VNC-only password. Use Mac account sign-in (Apple ARD).
           sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy no -setreqperm -reqperm no
@@ -102,6 +113,13 @@ jobs:
           sudo launchctl kickstart -k system/com.apple.screensharing || true
           echo "console user: $(stat -f %Su /dev/console)"
           echo "vnc user UID: $(id -u "$VNC_USER")"
+          # displayplacer switches the virtual display to a low resolution later,
+          # inside the vncuser desktop session.
+          curl -fsSL --retry 3 -o /tmp/displayplacer \
+            https://github.com/jakehilborn/displayplacer/releases/download/v1.4.0/displayplacer-apple-v140
+          chmod +x /tmp/displayplacer
+          xattr -c /tmp/displayplacer 2>/dev/null || true
+          xattr -dr com.apple.quarantine /tmp/displayplacer 2>/dev/null || true
           caffeinate -dimsu &
           caffeinate -u -t 2
           sleep 3
@@ -128,6 +146,16 @@ jobs:
           sudo rm -rf /Applications/Roblox.app
           sudo cp -R "$APP" /Applications/Roblox.app
           sudo xattr -dr com.apple.quarantine /Applications/Roblox.app || true
+          # Force Roblox's cheapest graphics preset. Only flags on Roblox's
+          # local-config allowlist are used, because the client ignores the rest:
+          # quality level 1, no MSAA, lowest textures, no grass, no voxel
+          # lighting, no DPI scaling. This is the big frame-rate lever.
+          sudo mkdir -p /Applications/Roblox.app/Contents/MacOS/ClientSettings
+          sudo tee /Applications/Roblox.app/Contents/MacOS/ClientSettings/ClientAppSettings.json > /dev/null <<'JSON'
+          {"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"0","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","FFlagDebugSkyGray":"True","DFFlagDisableDPIScale":"True"}
+          JSON
+          echo "=== Roblox client settings ==="
+          cat /Applications/Roblox.app/Contents/MacOS/ClientSettings/ClientAppSettings.json
           echo "=== Roblox.app binaries ==="
           ls -la /Applications/Roblox.app/Contents/MacOS
 
@@ -136,40 +164,132 @@ jobs:
           # The browser connects as vncuser through Apple Screen Sharing sign-in,
           # so Roblox must run in vncuser's own desktop session. That session
           # starts when the first Screen Sharing login happens, so wait for it
-          # in the background and then open Roblox there.
+          # in the background, make the screen small, then open Roblox there.
+          cat > /tmp/roblox-launch.sh <<'EOS'
+          #!/bin/bash
           VNC_USER=vncuser
           VUID=$(id -u "$VNC_USER")
-          nohup bash -c '
-            VNC_USER=vncuser
-            VUID=$(id -u "$VNC_USER")
-            echo "waiting for GUI session of $VNC_USER (uid $VUID)..."
-            for i in $(seq 1 720); do
-              if launchctl print "gui/$VUID" >/dev/null 2>&1; then break; fi
+          run_as_vnc() { launchctl asuser "$VUID" sudo -u "$VNC_USER" "$@"; }
+          echo "waiting for GUI session of $VNC_USER (uid $VUID)..."
+          for i in $(seq 1 720); do
+            if launchctl print "gui/$VUID" >/dev/null 2>&1; then break; fi
+            sleep 5
+          done
+          echo "GUI session found at $(date)"
+
+          # --- Shrink the screen ------------------------------------------
+          # Every pixel is rendered on a virtual GPU and then sent over the
+          # tunnel, so a smaller display speeds up both the game and the
+          # stream. Pick the smallest non-scaled ("scaling:off", so no 2x
+          # backing store) mode that is still readable.
+          echo "=== display modes before ==="
+          INFO=$(run_as_vnc /tmp/displayplacer list 2>&1 || true)
+          printf '%s\n' "$INFO" | head -60 || true
+          SID=$(printf '%s\n' "$INFO" | sed -n 's/^Persistent screen id: //p' | head -1)
+          CUR=$(printf '%s\n' "$INFO" | grep -E 'current mode' | head -1 || true)
+          MODE=$(printf '%s\n' "$INFO" | awk '
+            /res:[0-9]+x[0-9]+/ && /scaling:off/ {
+              m=""; res="";
+              for (i=1;i<=NF;i++) {
+                if ($i == "mode") m = $(i+1);
+                if ($i ~ /^res:/) res = substr($i, 5);
+              }
+              sub(/:.*/, "", m);
+              split(res, d, "x"); w = d[1]+0; h = d[2]+0;
+              if (w >= 800 && h >= 450 && w <= 1600) {
+                area = w * h;
+                if (best == 0 || area < best) { best = area; bm = m; bl = res; }
+              }
+            }
+            END { if (bm != "") printf "%s %s", bm, bl }' 2>/dev/null || true)
+          echo "current mode: $CUR"
+          echo "chosen low mode: $MODE"
+          MODE_ID=${MODE%% *}
+          MODE_RES=${MODE#* }
+          case "$MODE_ID" in
+            ''|*[!0-9]*) echo "SMALL SCREEN: not possible - the VM offers no low resolution mode; screen stays as it is" ;;
+            *)
+              if [ -n "$SID" ]; then
+                echo "setting display to $MODE_RES (mode $MODE_ID)"
+                run_as_vnc /tmp/displayplacer "id:$SID mode:$MODE_ID scaling:off origin:(0,0) degree:0" 2>&1 || true
+                sleep 3
+                echo "=== display modes after ==="
+                run_as_vnc /tmp/displayplacer list 2>&1 | grep -E 'Resolution:|current mode' | head -5 || true
+              else
+                echo "SMALL SCREEN: no screen id from displayplacer"
+              fi
+              ;;
+          esac
+
+          echo "clearing first-login prompts"
+          # Close the Apple Account / Setup Assistant sheet if it opened.
+          for j in 1 2 3; do
+            run_as_vnc killall "Setup Assistant" 2>/dev/null || true
+            run_as_vnc killall accountsd 2>/dev/null || true
+            sleep 2
+          done
+          # Less compositing work for the window server.
+          run_as_vnc defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/null || true
+          run_as_vnc defaults write com.apple.universalaccess reduceMotion -bool true 2>/dev/null || true
+          run_as_vnc defaults write com.apple.dock expose-animation-duration -float 0.1 2>/dev/null || true
+          run_as_vnc killall Dock 2>/dev/null || true
+
+          open_roblox() {
+            for i in $(seq 1 30); do
+              launchctl asuser "$VUID" sudo -u "$VNC_USER" open -a /Applications/Roblox.app && return 0
               sleep 5
             done
-            echo "GUI session found, clearing first-login prompts"
-            # Close the Apple Account / Setup Assistant sheet if it opened.
-            for j in 1 2 3; do
-              launchctl asuser "$VUID" sudo -u "$VNC_USER" killall "Setup Assistant" 2>/dev/null || true
-              launchctl asuser "$VUID" sudo -u "$VNC_USER" killall accountsd 2>/dev/null || true
-              sleep 2
-            done
-            echo "opening Roblox"
-            for i in $(seq 1 60); do
-              launchctl asuser "$VUID" sudo -u "$VNC_USER" open -a /Applications/Roblox.app && break
-              sleep 5
-            done
-            sleep 15
-            echo "=== Roblox processes for $VNC_USER ==="
-            pgrep -fl -u "$VNC_USER" -i roblox || echo "WARNING: no Roblox process found for $VNC_USER"
-            LOGDIR="/Users/$VNC_USER/Library/Logs/Roblox"
-            if [ -d "$LOGDIR" ]; then
-              f=$(ls -t "$LOGDIR"/*.log 2>/dev/null | head -1)
-              if [ -n "$f" ]; then echo "--- $f ---"; tail -30 "$f"; fi
-            else
-              echo "No Roblox logs at $LOGDIR yet"
-            fi
-          ' > /tmp/roblox-launch.log 2>&1 &
+            return 1
+          }
+
+          # First launch: Roblox creates its settings file. Then set graphics
+          # quality 1 and a 60 fps cap there too, and launch again so the game
+          # actually starts with them.
+          echo "opening Roblox (first launch to create its settings)"
+          open_roblox || true
+          GBS=""
+          for i in $(seq 1 40); do
+            GBS=$(ls "/Users/$VNC_USER/Library/Roblox/GlobalBasicSettings_13.xml" 2>/dev/null | head -1 || true)
+            [ -n "$GBS" ] && break
+            sleep 2
+          done
+          sleep 4
+          if [ -n "$GBS" ]; then
+            echo "settings file: $GBS"
+            run_as_vnc killall RobloxPlayer 2>/dev/null || true
+            sleep 3
+            cp "$GBS" /tmp/gbs.xml
+          python3 - <<'PY'
+          import re
+          p = "/tmp/gbs.xml"
+          s = open(p).read()
+          for name, val in (("FramerateCap", 60), ("GraphicsQualityLevel", 1)):
+              pat = re.compile(r'(<int name="%s">)\d+(</int>)' % name)
+              if pat.search(s):
+                  s = pat.sub(lambda m: m.group(1) + str(val) + m.group(2), s)
+          open(p, "w").write(s)
+          PY
+            run_as_vnc cp /tmp/gbs.xml "$GBS" 2>/dev/null || true
+            echo "settings now: $(grep -Eo '(FramerateCap|GraphicsQualityLevel)">[0-9]*' "$GBS" | tr '\n' ' ')"
+          else
+            echo "no GlobalBasicSettings file yet; the ClientAppSettings flags still set quality 1"
+          fi
+
+          echo "opening Roblox (final launch) $(date)"
+          open_roblox || true
+          sleep 15
+          echo "=== Roblox processes for $VNC_USER ==="
+          pgrep -fl -u "$VNC_USER" -i roblox || echo "WARNING: no Roblox process found for $VNC_USER"
+          LOGDIR="/Users/$VNC_USER/Library/Logs/Roblox"
+          if [ -d "$LOGDIR" ]; then
+            f=$(ls -t "$LOGDIR"/*.log 2>/dev/null | head -1)
+            if [ -n "$f" ]; then echo "--- $f ---"; tail -40 "$f"; fi
+          else
+            echo "No Roblox logs at $LOGDIR yet"
+          fi
+          EOS
+          chmod +x /tmp/roblox-launch.sh
+          nohup bash /tmp/roblox-launch.sh > /tmp/roblox-launch.log 2>&1 &
           echo "Roblox launcher started in background (log: /tmp/roblox-launch.log)"
 
       - name: Start noVNC, cloudflared, and keep session alive
@@ -179,14 +299,21 @@ jobs:
           rm -rf /tmp/novnc && mkdir -p /tmp/novnc
           tar -xzf /tmp/novnc.tar.gz -C /tmp/novnc --strip-components=1
           # macOS Screen Sharing does not send a cursor shape, so the browser
-          # hides the mouse pointer. Turn on noVNC's dot cursor by default.
+          # hides the mouse pointer: turn on noVNC's dot cursor by default.
+          # Quality 2 / compression 9 keeps frames small over the free tunnel,
+          # so the queue stays empty and clicks arrive without delay.
           python3 - <<'PY'
           p = '/tmp/novnc/app/ui.js'
           s = open(p).read()
-          old = "UI.initSetting('show_dot', false);"
-          assert old in s, 'noVNC show_dot setting not found'
-          open(p, 'w').write(s.replace(old, "UI.initSetting('show_dot', true);", 1))
-          print('noVNC dot cursor enabled')
+          for old, new in [
+              ("UI.initSetting('show_dot', false);", "UI.initSetting('show_dot', true);"),
+              ("UI.initSetting('quality', 6);", "UI.initSetting('quality', 2);"),
+              ("UI.initSetting('compression', 2);", "UI.initSetting('compression', 9);"),
+          ]:
+              assert old in s, 'noVNC setting not found: ' + old
+              s = s.replace(old, new, 1)
+          open(p, 'w').write(s)
+          print('noVNC patched: dot cursor on, JPEG quality 2, compression 9')
           PY
           # websockify is not a Homebrew formula. Install it with pip in a venv.
           python3 -m venv /tmp/venv
@@ -212,4 +339,13 @@ jobs:
           echo "VNC_USERNAME=vncuser"
           echo "VNC_PASSWORD=Cloud123"
           echo "Session active. Open WEB_URL above in your browser. Cancel this run to end."
+          # Perf samples: they show which process is the bottleneck (Roblox =
+          # rendering, screensharingd = screen capture/encoding).
+          for i in $(seq 1 40); do
+            sleep 30
+            echo "=== perf sample $i ($(date +%H:%M:%S)) ==="
+            ps -Ao pcpu,pmem,comm | sort -nr | head -5
+          done
+          echo "=== launcher log ==="
+          tail -60 /tmp/roblox-launch.log || true
           while true; do sleep 3600; done
