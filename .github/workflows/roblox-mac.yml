@@ -43,9 +43,40 @@ jobs:
           sudo cat /Library/Preferences/com.apple.VNCSettings.txt 2>/dev/null || echo "no VNCSettings.txt"
           echo
           sudo "$KICK" -activate
+          # macOS 14+ needs Screen Recording permission for Screen Sharing.
+          # Without it you log in and get a black screen. GitHub-hosted macOS
+          # images allow TCC.db changes at runtime (actions/runner-images#9529).
+          DB="/Library/Application Support/com.apple.TCC/TCC.db"
+          echo "=== TCC screen capture rows before ==="
+          sudo sqlite3 "$DB" "SELECT service,client,auth_value FROM access WHERE service='kTCCServiceScreenCapture';"
+          NOW=$(date +%s)
+          COLS=$(sudo sqlite3 "$DB" "SELECT count(*) FROM pragma_table_info('access');")
+          echo "TCC access columns: $COLS"
+          if [ "$COLS" -ge 17 ]; then
+            SQL="INSERT OR REPLACE INTO access VALUES('kTCCServiceScreenCapture','com.apple.screensharing.agent',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$NOW,NULL,NULL,'UNUSED',$NOW);"
+          else
+            SQL="INSERT OR REPLACE INTO access VALUES('kTCCServiceScreenCapture','com.apple.screensharing.agent',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$NOW);"
+          fi
+          sudo sqlite3 "$DB" "$SQL" || echo "WARNING: TCC.db write failed"
+          echo "=== TCC screen capture rows after ==="
+          sudo sqlite3 "$DB" "SELECT service,client,auth_value FROM access WHERE service='kTCCServiceScreenCapture';"
+          # Avoid the macOS 15+ "bypass the system private window picker" alert.
+          AP="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
+          mkdir -p "$(dirname "$AP")"
+          for proc in /opt/hca/hosted-compute-agent /usr/libexec/screensharingd /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/MacOS/ARDAgent /usr/sbin/screensharingd; do
+            defaults write "$AP" "$proc" -date "3024-01-01 00:00:00 +0000"
+          done
+          killall cfprefsd 2>/dev/null || true
+          # Restart Screen Sharing so it reads the new permission.
+          sudo launchctl kickstart -k system/com.apple.screensharing || true
+          echo "console user: $(stat -f %Su /dev/console)"
+          sudo dscl . -read /Users/runner 2>/dev/null | head -3 || true
           caffeinate -dimsu &
+          caffeinate -u -t 2
           sleep 3
           if nc -z -w 3 127.0.0.1 5900; then echo "VNC listening on 5900"; else echo "WARNING: VNC not listening on 5900"; fi
+          echo "=== screensharingd log (last 30s) ==="
+          log show --last 30s --style compact --predicate 'process == "screensharingd" OR process == "screensharingagent"' 2>/dev/null | tail -25 || true
 
       - name: Install Roblox for Mac (arm64)
         run: |
