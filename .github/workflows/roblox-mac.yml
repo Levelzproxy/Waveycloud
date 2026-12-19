@@ -33,11 +33,15 @@ jobs:
           set -e
           KICK=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
           sudo "$KICK" -configure -allowAccessFor -allUsers -privs -all
-          sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy yes
-          # Encode VNC password (max 8 chars) the way macOS stores it.
-          echo "Cloud123" | perl -we 'BEGIN { @k = unpack "C*", pack "H*", "1734516E8BA8C5E2FF1C39567390ADCA"}; $_ = <>; chomp; s/^(.{8}).*/$1/; @p = unpack "C*", $_; foreach (@k) { printf "%02X", $_ ^ (shift @p || 0) }; print "\n"' | sudo tee /Library/Preferences/com.apple.VNCSettings.txt > /dev/null
-          sudo chmod 600 /Library/Preferences/com.apple.VNCSettings.txt
+          # Let kickstart set the legacy VNC password (max 8 chars).
+          # Hand-writing com.apple.VNCSettings.txt does not work on macOS 15,
+          # and then the Mac asks for a mac user name + password instead.
+          sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw Cloud123
+          sudo "$KICK" -configure -clientopts -setreqperm -reqperm no
           sudo "$KICK" -restart -agent -console
+          echo "=== VNC password file ==="
+          sudo cat /Library/Preferences/com.apple.VNCSettings.txt 2>/dev/null || echo "no VNCSettings.txt"
+          echo
           sudo "$KICK" -activate
           caffeinate -dimsu &
           sleep 3
@@ -87,6 +91,17 @@ jobs:
           curl -fsSL -o /tmp/novnc.tar.gz https://github.com/novnc/noVNC/archive/refs/heads/master.tar.gz
           rm -rf /tmp/novnc && mkdir -p /tmp/novnc
           tar -xzf /tmp/novnc.tar.gz -C /tmp/novnc --strip-components=1
+          # Make noVNC prefer the simple VNC password (type 2) over Apple's
+          # sign-in prompt (type 30). macOS offers Apple sign-in first.
+          python3 - <<'PY'
+          p = '/tmp/novnc/core/rfb.js'
+          s = open(p).read()
+          old = 'for (let type of types) {\n                if (this._isSupportedSecurityType(type)) {'
+          new = 'if (types.includes(2)) { this._rfbAuthScheme = 2; }\n            for (let type of types) {\n                if (this._rfbAuthScheme !== -1) { break; }\n                if (this._isSupportedSecurityType(type)) {'
+          assert old in s, 'noVNC patch point not found'
+          open(p, 'w').write(s.replace(old, new, 1))
+          print('noVNC patched to use VNC password auth')
+          PY
           # websockify is not a Homebrew formula. Install it with pip in a venv.
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip -q install --upgrade pip websockify
