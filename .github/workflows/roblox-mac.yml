@@ -1,0 +1,105 @@
+# New approach: native Roblox for macOS (Apple silicon) on a free GitHub-hosted
+# macOS runner. No Windows VM, no emulator, no RDP client. The Mac screen is
+# shared with the browser through built-in Screen Sharing (VNC) -> noVNC ->
+# cloudflared quick tunnel.
+#
+# Run: Actions tab -> "roblox-mac" -> Run workflow. Open WEB_URL from the log.
+# Stop: Cancel the run. The job dies with the runner.
+
+name: roblox-mac
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: roblox-mac
+  cancel-in-progress: true
+
+jobs:
+  roblox:
+    runs-on: macos-15
+    timeout-minutes: 350
+
+    steps:
+      - name: Show machine info
+        run: |
+          uname -a
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          system_profiler SPDisplaysDataType | head -40
+
+      - name: Enable VNC (built-in Screen Sharing) with password
+        run: |
+          set -e
+          KICK=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
+          sudo "$KICK" -configure -allowAccessFor -allUsers -privs -all
+          sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy yes
+          # Encode VNC password (max 8 chars) the way macOS stores it.
+          echo "Cloud123" | perl -we 'BEGIN { @k = unpack "C*", pack "H*", "1734516E8BA8C5E2FF1C39567390ADCA"}; $_ = <>; chomp; s/^(.{8}).*/$1/; @p = unpack "C*", $_; foreach (@k) { printf "%02X", $_ ^ (shift @p || 0) }; print "\n"' | sudo tee /Library/Preferences/com.apple.VNCSettings.txt > /dev/null
+          sudo chmod 600 /Library/Preferences/com.apple.VNCSettings.txt
+          sudo "$KICK" -restart -agent -console
+          sudo "$KICK" -activate
+          caffeinate -dimsu &
+          sleep 3
+          if nc -z -w 3 127.0.0.1 5900; then echo "VNC listening on 5900"; else echo "WARNING: VNC not listening on 5900"; fi
+
+      - name: Install Roblox for Mac (arm64)
+        run: |
+          set -e
+          INFO=$(curl -fsSL https://clientsettingscdn.roblox.com/v1/client-version/MacPlayer)
+          echo "version info: $INFO"
+          UP=$(echo "$INFO" | python3 -c "import sys,json; print(json.load(sys.stdin)['clientVersionUpload'])")
+          URL="https://setup.rbxcdn.com/mac/arm64/${UP}-RobloxPlayer.zip"
+          echo "downloading $URL"
+          curl -fsSL --retry 3 -o /tmp/RobloxPlayer.zip "$URL"
+          ls -la /tmp/RobloxPlayer.zip
+          rm -rf /tmp/robloxmac && mkdir -p /tmp/robloxmac
+          unzip -q -o /tmp/RobloxPlayer.zip -d /tmp/robloxmac
+          ls -la /tmp/robloxmac
+          APP=$(find /tmp/robloxmac -maxdepth 2 -name "*.app" | head -1)
+          echo "app: $APP"
+          test -n "$APP"
+          sudo rm -rf /Applications/Roblox.app
+          sudo cp -R "$APP" /Applications/Roblox.app
+          sudo xattr -dr com.apple.quarantine /Applications/Roblox.app || true
+          echo "=== Roblox.app binaries ==="
+          ls -la /Applications/Roblox.app/Contents/MacOS
+
+      - name: Launch Roblox
+        run: |
+          open -a /Applications/Roblox.app
+          sleep 15
+          echo "=== Roblox processes ==="
+          pgrep -fl -i "roblox" || echo "WARNING: no Roblox process found"
+          echo "=== Roblox logs ==="
+          LOGDIR="$HOME/Library/Logs/Roblox"
+          if [ -d "$LOGDIR" ]; then
+            ls -lat "$LOGDIR" | head -10
+            f=$(ls -t "$LOGDIR"/*.log 2>/dev/null | head -1)
+            if [ -n "$f" ]; then echo "--- $f ---"; tail -40 "$f"; fi
+          else
+            echo "No Roblox logs at $LOGDIR"
+          fi
+
+      - name: Start noVNC, cloudflared, and keep session alive
+        run: |
+          set -e
+          curl -fsSL -o /tmp/novnc.tar.gz https://github.com/novnc/noVNC/archive/refs/heads/master.tar.gz
+          rm -rf /tmp/novnc && mkdir -p /tmp/novnc
+          tar -xzf /tmp/novnc.tar.gz -C /tmp/novnc --strip-components=1
+          brew install websockify cloudflared
+          nohup websockify --web /tmp/novnc 6080 localhost:5900 > /tmp/ws.log 2>&1 &
+          sleep 4
+          if curl -fsS -o /dev/null http://localhost:6080/vnc.html; then echo "noVNC local OK"; else echo "WARNING: noVNC not responding"; cat /tmp/ws.log; fi
+          nohup cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /tmp/cf.log 2>&1 &
+          URL=""
+          for i in $(seq 1 45); do
+            URL=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          if [ -z "$URL" ]; then echo "cloudflared log:"; tail -40 /tmp/cf.log; exit 1; fi
+          echo "WEB_URL=${URL}/vnc.html"
+          echo "VNC_PASSWORD=Cloud123"
+          echo "Session active. Open WEB_URL above in your browser. Cancel this run to end."
+          while true; do sleep 3600; done
