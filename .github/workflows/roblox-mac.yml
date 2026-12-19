@@ -32,16 +32,40 @@ jobs:
         run: |
           set -e
           KICK=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
+          # A simple VNC password has no user identity. On macOS 15 it lands on
+          # the loginwindow session: a frozen login screen where typing does
+          # nothing. So use Apple sign-in (user name + password) instead, with
+          # a new user that we create and know the password of. The built-in
+          # runner user has a SecureToken and its password cannot be reset.
+          VNC_USER=vncuser
+          VNC_PASS=Cloud123
+          if ! id "$VNC_USER" >/dev/null 2>&1; then
+            MAXUID=$(dscl . -list /Users UniqueID | awk '{print $2}' | sort -n | tail -1)
+            NEWUID=$((MAXUID + 1))
+            [ "$NEWUID" -lt 1001 ] && NEWUID=1001
+            sudo dscl . -create "/Users/$VNC_USER"
+            sudo dscl . -create "/Users/$VNC_USER" UserShell /bin/bash
+            sudo dscl . -create "/Users/$VNC_USER" RealName "VNC User"
+            sudo dscl . -create "/Users/$VNC_USER" UniqueID "$NEWUID"
+            sudo dscl . -create "/Users/$VNC_USER" PrimaryGroupID 20
+            sudo dscl . -create "/Users/$VNC_USER" NFSHomeDirectory "/Users/$VNC_USER"
+            sudo dscl . -passwd "/Users/$VNC_USER" "$VNC_PASS"
+            sudo createhomedir -c -u "$VNC_USER" >/dev/null 2>&1 || true
+            sudo dseditgroup -o edit -a "$VNC_USER" -t user admin || true
+          fi
+          echo "vnc user: $(id "$VNC_USER")"
+          # Skip first-login setup screens for the new user.
+          for k in DidSeeSetupAssistant DidSeePrivacy DidSeeScreenTime DidSeeAccessibility DidSeeAppearance DidSeeSiri DidSeeTouchID DidSeeTerms DidSeeTips DidSeeiCloud DidSeeAnalytics DidSeeFileVault DidSeeAppStore DidSeeDisplay DidSeeLanguage; do
+            sudo -u "$VNC_USER" defaults write com.apple.SetupAssistant "$k" -bool true 2>/dev/null || true
+          done
+          sudo -u "$VNC_USER" defaults write com.apple.SetupAssistant LastSeenCloudProductVersion -string "$(sw_vers -productVersion)" 2>/dev/null || true
+          sudo -u "$VNC_USER" defaults write com.apple.screensaver askForPassword -int 0 2>/dev/null || true
+          sudo -u "$VNC_USER" defaults write com.apple.screensaver idleTime -int 0 2>/dev/null || true
+          sudo pmset -a sleep 0 displaysleep 0 || true
           sudo "$KICK" -configure -allowAccessFor -allUsers -privs -all
-          # Let kickstart set the legacy VNC password (max 8 chars).
-          # Hand-writing com.apple.VNCSettings.txt does not work on macOS 15,
-          # and then the Mac asks for a mac user name + password instead.
-          sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw Cloud123
-          sudo "$KICK" -configure -clientopts -setreqperm -reqperm no
+          # No legacy VNC-only password. Use Mac account sign-in (Apple ARD).
+          sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy no -setreqperm -reqperm no
           sudo "$KICK" -restart -agent -console
-          echo "=== VNC password file ==="
-          sudo cat /Library/Preferences/com.apple.VNCSettings.txt 2>/dev/null || echo "no VNCSettings.txt"
-          echo
           sudo "$KICK" -activate
           # macOS 14+ needs Screen Recording permission for Screen Sharing.
           # Without it you log in and get a black screen. GitHub-hosted macOS
@@ -70,7 +94,7 @@ jobs:
           # Restart Screen Sharing so it reads the new permission.
           sudo launchctl kickstart -k system/com.apple.screensharing || true
           echo "console user: $(stat -f %Su /dev/console)"
-          sudo dscl . -read /Users/runner 2>/dev/null | head -3 || true
+          echo "vnc user UID: $(id -u "$VNC_USER")"
           caffeinate -dimsu &
           caffeinate -u -t 2
           sleep 3
@@ -100,21 +124,39 @@ jobs:
           echo "=== Roblox.app binaries ==="
           ls -la /Applications/Roblox.app/Contents/MacOS
 
-      - name: Launch Roblox
+      - name: Launch Roblox in the VNC user session
         run: |
-          open -a /Applications/Roblox.app
-          sleep 15
-          echo "=== Roblox processes ==="
-          pgrep -fl -i "roblox" || echo "WARNING: no Roblox process found"
-          echo "=== Roblox logs ==="
-          LOGDIR="$HOME/Library/Logs/Roblox"
-          if [ -d "$LOGDIR" ]; then
-            ls -lat "$LOGDIR" | head -10
-            f=$(ls -t "$LOGDIR"/*.log 2>/dev/null | head -1)
-            if [ -n "$f" ]; then echo "--- $f ---"; tail -40 "$f"; fi
-          else
-            echo "No Roblox logs at $LOGDIR"
-          fi
+          # The browser connects as vncuser through Apple Screen Sharing sign-in,
+          # so Roblox must run in vncuser's own desktop session. That session
+          # starts when the first Screen Sharing login happens, so wait for it
+          # in the background and then open Roblox there.
+          VNC_USER=vncuser
+          VUID=$(id -u "$VNC_USER")
+          nohup bash -c '
+            VNC_USER=vncuser
+            VUID=$(id -u "$VNC_USER")
+            echo "waiting for GUI session of $VNC_USER (uid $VUID)..."
+            for i in $(seq 1 720); do
+              if launchctl print "gui/$VUID" >/dev/null 2>&1; then break; fi
+              sleep 5
+            done
+            echo "GUI session found, opening Roblox"
+            for i in $(seq 1 60); do
+              launchctl asuser "$VUID" sudo -u "$VNC_USER" open -a /Applications/Roblox.app && break
+              sleep 5
+            done
+            sleep 15
+            echo "=== Roblox processes for $VNC_USER ==="
+            pgrep -fl -u "$VNC_USER" -i roblox || echo "WARNING: no Roblox process found for $VNC_USER"
+            LOGDIR="/Users/$VNC_USER/Library/Logs/Roblox"
+            if [ -d "$LOGDIR" ]; then
+              f=$(ls -t "$LOGDIR"/*.log 2>/dev/null | head -1)
+              if [ -n "$f" ]; then echo "--- $f ---"; tail -30 "$f"; fi
+            else
+              echo "No Roblox logs at $LOGDIR yet"
+            fi
+          ' > /tmp/roblox-launch.log 2>&1 &
+          echo "Roblox launcher started in background (log: /tmp/roblox-launch.log)"
 
       - name: Start noVNC, cloudflared, and keep session alive
         run: |
@@ -122,17 +164,6 @@ jobs:
           curl -fsSL -o /tmp/novnc.tar.gz https://github.com/novnc/noVNC/archive/refs/heads/master.tar.gz
           rm -rf /tmp/novnc && mkdir -p /tmp/novnc
           tar -xzf /tmp/novnc.tar.gz -C /tmp/novnc --strip-components=1
-          # Make noVNC prefer the simple VNC password (type 2) over Apple's
-          # sign-in prompt (type 30). macOS offers Apple sign-in first.
-          python3 - <<'PY'
-          p = '/tmp/novnc/core/rfb.js'
-          s = open(p).read()
-          old = 'for (let type of types) {\n                if (this._isSupportedSecurityType(type)) {'
-          new = 'if (types.includes(2)) { this._rfbAuthScheme = 2; }\n            for (let type of types) {\n                if (this._rfbAuthScheme !== -1) { break; }\n                if (this._isSupportedSecurityType(type)) {'
-          assert old in s, 'noVNC patch point not found'
-          open(p, 'w').write(s.replace(old, new, 1))
-          print('noVNC patched to use VNC password auth')
-          PY
           # websockify is not a Homebrew formula. Install it with pip in a venv.
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip -q install --upgrade pip websockify
@@ -154,6 +185,7 @@ jobs:
           done
           if [ -z "$URL" ]; then echo "cloudflared log:"; tail -40 /tmp/cf.log; exit 1; fi
           echo "WEB_URL=${URL}/vnc.html"
+          echo "VNC_USERNAME=vncuser"
           echo "VNC_PASSWORD=Cloud123"
           echo "Session active. Open WEB_URL above in your browser. Cancel this run to end."
           while true; do sleep 3600; done
