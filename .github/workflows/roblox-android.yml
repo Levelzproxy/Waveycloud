@@ -536,12 +536,9 @@ jobs:
           ENC_SERIAL=$(SERIAL="$SERIAL" python3 -c 'import os,urllib.parse;print(urllib.parse.quote(os.environ["SERIAL"],safe=""))')
           STREAM="https://${HOST}/#!action=stream&udid=${ENC_SERIAL}&player=webcodecs&maxFps=${FPS}&bitrate=${VIDEO_BITRATE}&iFrameInterval=1&captureKeyboard=true&ws=${WS}"
 
-          # The link is a live phone with your Roblox account, so keep it out of
-          # the job log. It goes only to the run's Summary page. add-mask makes
-          # sure no later command prints it by accident.
-          echo "::add-mask::$URL"
-          echo "::add-mask::$STREAM"
+          # Print the link in the job log and in the run Summary so it is easy to find.
           {
+
             echo "## Roblox is ready"
             echo ""
             echo "Open this link in Chrome:"
@@ -556,5 +553,5 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           adb -s localhost:5555 shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
-          echo "READY: open the link shown on this run's Summary page"
+          echo "READY: $STREAM"
           sleep 20000
