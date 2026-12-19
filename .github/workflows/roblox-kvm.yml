@@ -75,21 +75,37 @@ jobs:
           W="${RES%x*}"; H="${RES#*x}"
           case "$W$H" in ''|*[!0-9]*) W=640; H=360; RES=640x360 ;; esac
           echo "W=$W" >> "$GITHUB_ENV"; echo "H=$H" >> "$GITHUB_ENV"; echo "RES=$RES" >> "$GITHUB_ENV"
-          echo "no" | avdmanager create avd -n cloudphone -k "$IMG" --force --device "pixel_5" 2>/dev/null || \
+          # Create the AVD (do not suppress stderr; we need to see failures).
+          echo "no" | avdmanager create avd -n cloudphone -k "$IMG" --force --device "pixel_5" || \
             echo "no" | avdmanager create avd -n cloudphone -k "$IMG" --force
-          AVD_DIR="$HOME/.android/avd/cloudphone.avd"
+          echo "--- avdmanager list avd ---"
+          avdmanager list avd || true
+          echo "--- locate cloudphone.ini ---"
+          FOUND_INI="$(find / -name 'cloudphone.ini' 2>/dev/null | head -n1 || true)"
+          echo "FOUND_INI=$FOUND_INI"
+          if [ -z "$FOUND_INI" ]; then
+            echo "AVD CREATION FAILED: cloudphone.ini not found"
+            find /home/runner /root /usr/local/lib/android -maxdepth 4 -name '*.avd' -type d 2>/dev/null || true
+            exit 1
+          fi
+          AVD_HOME="$(dirname "$FOUND_INI")"
+          echo "AVD_HOME=$AVD_HOME" >> "$GITHUB_ENV"
+          AVD_DIR="$AVD_HOME/cloudphone.avd"
+          echo "AVD_DIR=$AVD_DIR"
           # set resolution in config
           if [ -f "$AVD_DIR/config.ini" ]; then
             sed -i '/^hw.lcd.width=/d;/^hw.lcd.height=/d;/^hw.lcd.density=/d' "$AVD_DIR/config.ini"
             printf 'hw.lcd.width=%s\nhw.lcd.height=%s\nhw.lcd.density=160\n' "$W" "$H" >> "$AVD_DIR/config.ini"
           fi
-          echo "AVD created"; cat "$AVD_DIR/config.ini" | grep -E 'hw.lcd' || true
+          echo "AVD created"; grep -E 'hw.lcd' "$AVD_DIR/config.ini" || true
 
       - name: Boot emulator (KVM)
         run: |
           set -u
           export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
           export PATH="$ANDROID_SDK_ROOT/platform-tools:$ANDROID_SDK_ROOT/emulator:$PATH"
+          export ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME"
           timeout 15 adb start-server >/dev/null 2>&1 || true
           # disable animations in the image later; boot now
           emulator -avd cloudphone -no-window -no-boot-anim -gpu swiftshader_indirect \
