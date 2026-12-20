@@ -83,6 +83,14 @@ jobs:
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y cuttlefish-base cuttlefish-user
 
+          # cvd refuses to start unless the user is in the cvdnetwork group.
+          # Group changes need a new login, so add root/runner now; sudo reads
+          # the group list again for the launch step below.
+          sudo groupadd -f cvdnetwork || true
+          sudo usermod -aG cvdnetwork,kvm root || true
+          sudo usermod -aG cvdnetwork,kvm "$USER" || true
+          echo "root groups: $(sudo id -nG)"
+
           # A reboot would normally load kernel modules, udev rules and group
           # membership. A GitHub job cannot reboot, so do it inline.
           for m in kvm vhost_vsock vmw_vsock_virtio_transport vhost_net tun fuse; do
@@ -144,6 +152,9 @@ jobs:
             --start_webrtc=false --num_instances=1
           EOF
           chmod +x "$CF/start.sh"
+          # Confirm the launch user (root via sudo) is in cvdnetwork.
+          sudo id -nG | tr ' ' '\n' | grep -qx cvdnetwork || sudo usermod -aG cvdnetwork,kvm root
+          echo "launch groups: $(sudo id -nG)"
           sudo "$CF/start.sh" > /tmp/launch.log 2>&1 || { echo "launch_cvd failed"; cat /tmp/launch.log; exit 1; }
           echo "--- launch log ---"
           cat /tmp/launch.log
