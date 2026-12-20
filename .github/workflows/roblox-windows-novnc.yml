@@ -101,20 +101,25 @@ jobs:
           $cf = "C:\cloudflared.exe"
           $log = "C:\tunnel.log"
           if (Test-Path $log) { Remove-Item $log -Force }
-          Start-Process -WindowStyle Hidden -FilePath $cf -ArgumentList "tunnel --url http://127.0.0.1:6080 --no-autoupdate" -RedirectStandardOutput $log -RedirectStandardError $log
+          $errLog = "C:\tunnel.err.log"
+          if (Test-Path $errLog) { Remove-Item $errLog -Force }
+          Start-Process -WindowStyle Hidden -FilePath $cf -ArgumentList "tunnel --url http://127.0.0.1:6080 --no-autoupdate" -RedirectStandardOutput $log -RedirectStandardError $errLog
           $url = ""
           for ($i = 0; $i -lt 60; $i++) {
             Start-Sleep -Seconds 2
-            if (Test-Path $log) {
-              $m = Select-String -Path $log -Pattern "https://[-a-z0-9]+\.trycloudflare\.com" | Select-Object -First 1
-              if ($m) {
-                $url = $m.Matches[0].Value
-                break
+            foreach ($f in @($log, $errLog)) {
+              if (Test-Path $f) {
+                $m = Select-String -Path $f -Pattern "https://[-a-z0-9]+\.trycloudflare\.com" | Select-Object -First 1
+                if ($m) {
+                  $url = $m.Matches[0].Value
+                  break
+                }
               }
+              if ($url) { break }
             }
           }
           if ([string]::IsNullOrWhiteSpace($url)) {
-            Write-Host "TUNNEL FAILED"; Get-Content $log -Tail 30 | Out-Host
+            Write-Host "TUNNEL FAILED"; Get-Content $log -Tail 30 -ErrorAction SilentlyContinue | Out-Host; Get-Content $errLog -Tail 30 -ErrorAction SilentlyContinue | Out-Host
             exit 1
           }
           $pw = if ([string]::IsNullOrWhiteSpace($env:VNC_PASSWORD)) { "roblox12" } else { $env:VNC_PASSWORD }
