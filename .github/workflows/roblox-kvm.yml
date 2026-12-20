@@ -18,7 +18,7 @@ on:
       resolution:
         description: "Screen size: 640x360 (default), 480x270 (fastest), 854x480 (sharper)"
         required: false
-        default: "640x360"
+        default: "480x270"
       android:
         description: "Android API level: 33 (default), 34"
         required: false
@@ -110,7 +110,9 @@ jobs:
           timeout 15 adb start-server >/dev/null 2>&1 || true
           # disable animations in the image later; boot now
           emulator -avd cloudphone -no-window -no-boot-anim -gpu swiftshader_indirect \
-            -accel on -memory 3072 -cores 4 -no-snapshot -noaudio -skip-adb-auth \
+            -accel on -memory 4096 -cores 2 -no-snapshot -noaudio -skip-adb-auth \
+            -no-metrics -camera-back none -camera-front none \
+            -dns-server 8.8.8.8,8.8.4.4 -netspeed full -netdelay none \
             -port 5554 \
             >/tmp/emulator.log 2>&1 &
           EPID=$!
@@ -183,7 +185,7 @@ jobs:
           set -u
           export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
           export PATH="$ANDROID_SDK_ROOT/platform-tools:$PATH"
-          FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"0","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","FFlagDebugGraphicsPreferOpenGL":"True","DFFlagDisableDPIScale":"True"}'
+          FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","DFFlagTextureQualityOverrideEnabled":"True","DFIntTextureQualityOverride":"0","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDebugPauseVoxelizer":"True","FFlagDebugGraphicsPreferOpenGL":"True","DFFlagDisableDPIScale":"True","DFIntTaskSchedulerTargetFps":"30","FIntRenderShadowIntensity":"0","FFlagDebugDisableTelemetry2":"True","DFFlagDisableDPIScale":"True"}'
           printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
           adb root >/dev/null 2>&1 || true
           sleep 3
@@ -216,7 +218,7 @@ jobs:
             sudo apt-get install -y -qq nodejs 2>/dev/null || true
           fi
           npx --yes serve-avd "$SERIAL" --host 0.0.0.0 --port 8000 \
-            --bit-rate 8 --size "${W}x${H}" >/tmp/serve-avd.log 2>&1 &
+            --bit-rate 4 --size "${W}x${H}" >/tmp/serve-avd.log 2>&1 &
           for i in $(seq 1 60); do
             curl -fsS --max-time 5 http://127.0.0.1:8000/ >/dev/null 2>&1 && { echo "stream ready"; break; }
             sleep 2
