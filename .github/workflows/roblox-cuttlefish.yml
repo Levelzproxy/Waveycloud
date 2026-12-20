@@ -25,9 +25,9 @@ on:
   workflow_dispatch:
     inputs:
       resolution:
-        description: "Screen size: 640x360 (default, fastest), 854x480"
+        description: "Screen size: 480x270 (default, fastest), 640x360, 854x480"
         required: false
-        default: "640x360"
+        default: "480x270"
 
 permissions:
   contents: read
@@ -72,7 +72,8 @@ jobs:
           sudo sysctl -p /etc/sysctl.d/99-cuttlefish-userns.conf || true
 
           sudo apt-get update -qq
-          sudo apt-get install -y -qq adb unzip curl openssl
+          sudo apt-get install -y -qq adb unzip curl openssl mesa-vulkan-drivers
+          ls /usr/share/vulkan/icd.d/ 2>/dev/null || true
 
           # Official Cuttlefish apt repo (Google Artifact Registry).
           curl -fsSL https://us-apt.pkg.dev/doc/repo-signing-key.gpg \
@@ -142,27 +143,32 @@ jobs:
           # sandbox (the runner restricts user namespaces). Run as the runner
           # user under the kvm and cvdnetwork groups, not as root.
           echo "runner groups: $(id -nG)"
-          # Two GPU modes. First ANGLE with host SwiftShader (better texture
-          # support than guest SwiftShader). If it does not boot in 5 minutes,
-          # stop it and fall back to guest SwiftShader, which already worked.
+          # ANGLE in the guest with rendering on the host keeps textures
+          # correct. Host lavapipe (Mesa Vulkan) is faster than host
+          # SwiftShader, so try it first. Host SwiftShader is the proven
+          # mode: it booted and textures rendered, but it was slow. Guest
+          # SwiftShader is the last fallback (boots, black world).
+          # Guest gets 3 CPUs so the host software renderer has CPU left.
           BOOTED=0
-          for GPU in gfxstream_guest_angle_host_swiftshader guest_swiftshader; do
+          for SPEC in gfxstream_guest_angle_host_lavapipe:180 gfxstream_guest_angle_host_swiftshader:300 guest_swiftshader:300; do
+            GPU="${SPEC%:*}"
+            WAIT="${SPEC#*:}"
             cat > "$CF/start.sh" <<EOF
           #!/bin/bash
           cd "$CF"
           export HOME="$CF"
           exec ./bin/launch_cvd -daemon --report_anonymous_usage_stats=n \
-            -memory_mb=4096 -cpus=4 \
+            -memory_mb=4096 -cpus=3 \
             -gpu_mode=$GPU \
             -enable_sandbox=false \
             -start_webrtc=false
           EOF
             chmod +x "$CF/start.sh"
-            echo "--- trying gpu mode: $GPU ---"
+            echo "--- trying gpu mode: $GPU ($WAIT s) ---"
             sg kvm -c "sg cvdnetwork -c '$CF/start.sh'" > /tmp/launch.log 2>&1 || echo "launch_cvd returned an error for $GPU"
             cat /tmp/launch.log || true
             sleep 5
-            for i in $(seq 1 60); do
+            for i in $(seq 1 $((WAIT / 5))); do
               adb connect 127.0.0.1:6520 >/dev/null 2>&1 || true
               if adb devices | grep -qE '127\.0\.0\.1:6520[[:space:]]+device' \
                 && adb -s 127.0.0.1:6520 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
@@ -178,7 +184,7 @@ jobs:
               sleep 5
             done
             [ "$BOOTED" = "1" ] && break
-            echo "gpu mode $GPU did not boot in 300s - stopping it and trying the next mode"
+            echo "gpu mode $GPU did not boot in ${WAIT}s - stopping it and trying the next mode"
             ( cd "$CF" && ./bin/stop_cvd ) >/dev/null 2>&1 || true
             sleep 5
           done
@@ -224,9 +230,9 @@ jobs:
           adb -s "$SERIAL" shell settings put secure immersive_mode_confirmations confirmed || true
           adb -s "$SERIAL" shell settings put global policy_control 'immersive.full=*' || true
           # Landscape phone at a light software-rendered size.
-          RES="${RES_INPUT:-640x360}"
+          RES="${RES_INPUT:-480x270}"
           W="${RES%x*}"; H="${RES#*x}"
-          case "$W$H" in ''|*[!0-9]*) W=640; H=360 ;; esac
+          case "$W$H" in ''|*[!0-9]*) W=480; H=270 ;; esac
           echo "W=$W" >> "$GITHUB_ENV"; echo "H=$H" >> "$GITHUB_ENV"
           adb -s "$SERIAL" shell wm size "${W}x${H}" || true
           adb -s "$SERIAL" shell wm density 160 || true
@@ -258,7 +264,7 @@ jobs:
           # voxelizer (it turns world lighting black), do NOT force OpenGL
           # (textures break), and do NOT force texture quality to 0 (textures
           # go black). Only lower quality level, MSAA, grass, shadows and FPS.
-          FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"2","FIntDebugForceMSAASamples":"1","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDisableDPIScale":"True","DFIntTaskSchedulerTargetFps":"30","FIntRenderShadowIntensity":"0","FFlagDebugDisableTelemetry2":"True"}'
+          FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDisableDPIScale":"True","DFIntTaskSchedulerTargetFps":"30","FIntRenderShadowIntensity":"0","FFlagDebugDisableTelemetry2":"True"}'
           printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
           adb -s "$SERIAL" root >/dev/null 2>&1 || true
           sleep 3
@@ -338,7 +344,7 @@ jobs:
         run: |
           set -u
           SERIAL="${SERIAL:-127.0.0.1:6520}"
-          W="${W:-640}"; H="${H:-360}"
+          W="${W:-480}"; H="${H:-270}"
           # Unlock before launch: wake, dismiss keyguard, swipe up if needed.
           adb -s "$SERIAL" shell locksettings set-disabled true >/dev/null 2>&1 || true
           adb -s "$SERIAL" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
