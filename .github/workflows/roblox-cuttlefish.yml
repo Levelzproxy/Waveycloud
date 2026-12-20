@@ -145,12 +145,12 @@ jobs:
           echo "runner groups: $(id -nG)"
           # guest_swiftshader renders in the guest and is fast, but it draws
           # the world black on this image, so do not use it. Use the host
-          # modes, which render textures correctly. Give the host renderer
-          # more CPU by using only 1 guest CPU (the runner has 2 cores /
-          # 4 threads), so host lavapipe has 3 threads. guest_lavapipe is
+          # modes, which render textures correctly. 1 guest CPU made the
+          # phone itself laggy, so use 2 guest CPUs (the runner has 2 cores /
+          # 4 threads), leaving 2 threads for host lavapipe. guest_lavapipe is
           # tried first but skips fast because this image does not support it.
           BOOTED=0
-          for SPEC in guest_lavapipe:30:6 gfxstream_guest_angle_host_lavapipe:180:1 gfxstream_guest_angle_host_swiftshader:300:1; do
+          for SPEC in guest_lavapipe:30:6 gfxstream_guest_angle_host_lavapipe:180:2 gfxstream_guest_angle_host_swiftshader:300:2; do
             GPU="$(echo "$SPEC" | cut -d: -f1)"
             WAIT="$(echo "$SPEC" | cut -d: -f2)"
             CPUS="$(echo "$SPEC" | cut -d: -f3)"
