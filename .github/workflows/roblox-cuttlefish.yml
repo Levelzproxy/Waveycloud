@@ -6,9 +6,9 @@
 # under crosvm (KVM), is built for headless cloud/CI servers, boots a full
 # Android 16 image, and is driven over ADB.
 #
-# The screen is streamed to the browser with serve-avd (WebCodecs/MJPEG over
-# WebSocket) through a cloudflared quick tunnel, the same way the old Android
-# workflow did. So you get one browser URL, no install, no remote desktop app.
+# The screen is streamed to the browser with ws-scrcpy (web client for scrcpy)
+# through a cloudflared quick tunnel, the same way cloud-phone.yml did. So you
+# get one browser URL, no install, no remote desktop app.
 #
 # You have NOT tried Cuttlefish before: it is not the Studio emulator, not
 # redroid, not macOS, not Windows, not Linux Roblox, not cloud gaming.
@@ -260,15 +260,60 @@ jobs:
             sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
           fi
 
-          npx --yes serve-avd "$SERIAL" --host 0.0.0.0 --port 8000 \
-            --bit-rate 4 --size "${W}x${H}" >/tmp/serve-avd.log 2>&1 &
+          # --- ws-scrcpy: web client for scrcpy ---------------------------
+          for attempt in 1 2 3; do
+            git clone --depth 1 https://github.com/NetrisTV/ws-scrcpy.git /tmp/ws-scrcpy && break
+            echo "ws-scrcpy clone attempt $attempt failed"
+            rm -rf /tmp/ws-scrcpy
+            sleep 10
+          done
+          [ -d /tmp/ws-scrcpy ] || { echo "ws-scrcpy clone failed"; exit 1; }
+
+          # ws-scrcpy's default player settings are small (0.5 Mbps, 24fps,
+          # 480x480 bound). Set the real values in the source before the build.
+          FPS=30
+          VIDEO_BITRATE=2000000
+          export FPS VIDEO_BITRATE
+          for f in MsePlayer WebCodecsPlayer; do
+            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 2, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
+              "/tmp/ws-scrcpy/src/app/player/$f.ts"
+          done
+          if grep -q "bitrate: $VIDEO_BITRATE" /tmp/ws-scrcpy/src/app/player/WebCodecsPlayer.ts \
+            && grep -q "maxFps: $FPS" /tmp/ws-scrcpy/src/app/player/WebCodecsPlayer.ts; then
+            echo "STREAM TUNED: ${FPS}fps / $(( VIDEO_BITRATE / 1000000 ))Mbps"
+          else
+            echo "STREAM TUNE MISSED - using ws-scrcpy defaults"
+          fi
+
+          # The canvas players queue 100ms of decoded frames before dropping.
+          # Two frames is enough for a 30fps draw loop.
+          perl -0pi -e 's/const maxStored = this\.videoSettings\.maxFps \/ 10; \/\/ for 100ms/const maxStored = Math.max(2, Math.round(this.videoSettings.maxFps \/ 30));/' \
+            /tmp/ws-scrcpy/src/app/player/BaseCanvasBasedPlayer.ts
+          grep -q 'maxFps / 30' /tmp/ws-scrcpy/src/app/player/BaseCanvasBasedPlayer.ts \
+            && echo "LATENCY: decode queue trimmed" \
+            || echo "LATENCY PATCH MISSED"
+
+          # ws-scrcpy ships no prebuilt web client, so build it here.
+          ( cd /tmp/ws-scrcpy && npm install --no-audit --no-fund && npm run dist ) > /tmp/ws-build.log 2>&1 || true
+          if [ -f /tmp/ws-scrcpy/dist/public/index.html ]; then
+            echo "web client built"
+          else
+            echo "WEB CLIENT BUILD FAILED"
+            tail -n 40 /tmp/ws-build.log
+            exit 1
+          fi
+
+          printf 'server:\n  - secure: false\n    port: 8002\n' > /tmp/ws-config.yml
+          ( while true; do ( cd /tmp/ws-scrcpy/dist && WS_SCRCPY_CONFIG=/tmp/ws-config.yml node index.js ); echo "ws-scrcpy exited ($?), restarting"; sleep 2; done ) > /tmp/ws.log 2>&1 &
+
           for i in $(seq 1 60); do
-            curl -fsS --max-time 5 http://127.0.0.1:8000/ >/dev/null 2>&1 && { echo "stream ready"; break; }
+            curl -fsS --max-time 5 http://127.0.0.1:8002/ >/dev/null 2>&1 && { echo "stream ready"; break; }
             sleep 2
           done
-          tail -n 10 /tmp/serve-avd.log || true
+          curl -fsS --max-time 5 http://127.0.0.1:8002/ >/dev/null 2>&1 || { echo "ws-scrcpy did not start"; tail -n 30 /tmp/ws.log; exit 1; }
+          tail -n 10 /tmp/ws.log || true
 
-          cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate >/tmp/tunnel.log 2>&1 &
+          cloudflared tunnel --url http://127.0.0.1:8002 --no-autoupdate >/tmp/tunnel.log 2>&1 &
           URL=""
           for i in $(seq 1 60); do
             URL=$(grep -oE 'https://[-a-z0-9]+\.trycloudflare\.com' /tmp/tunnel.log | head -n1 || true)
@@ -277,17 +322,23 @@ jobs:
           done
           if [ -z "$URL" ]; then echo "TUNNEL FAILED"; tail -n 30 /tmp/tunnel.log; exit 1; fi
           URL="${URL%/}"
+          HOST="${URL#https://}"
+          # Direct stream link for ws-scrcpy. The ws part goes through its
+          # proxy-adb websocket to the scrcpy server on the device (tcp:8886).
+          WS_INNER="wss://${HOST}/?action=proxy-adb&remote=tcp%3A8886&udid=${SERIAL//:/%3A}"
+          WS_ENC=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$WS_INNER")
+          STREAM="${URL}/#!action=stream&udid=${SERIAL//:/%3A}&player=webcodecs&ws=${WS_ENC}"
           {
             echo "## Android is ready (Cuttlefish cloud device)"
             echo ""
             echo "Open this link in Chrome:"
             echo ""
-            echo "$URL"
+            echo "$STREAM"
             echo ""
             echo "Tap the Roblox tile, log in, play."
-            echo "Resolution: ${W}x${H}. This is Google's Cuttlefish cloud Android device."
+            echo "Resolution: ${W}x${H}. This is Google's Cuttlefish cloud Android device, streamed with ws-scrcpy."
             echo ""
             echo "The link stops when this job ends or you cancel the run."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "READY: $URL"
+          echo "READY: $STREAM"
           while true; do sleep 300; echo "alive $(date +%H:%M:%S)"; done
