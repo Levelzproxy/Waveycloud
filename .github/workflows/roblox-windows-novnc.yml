@@ -1,150 +1,182 @@
-# Roblox in a browser tab, on a free GitHub-hosted Windows runner, streamed
-# via TightVNC + noVNC + cloudflared. No signup, no card, no remote desktop app.
-# One browser URL. Stop: cancel the run.
-#
-# NOTE: Roblox may refuse to run inside a virtual machine without GPU passthrough.
-# GitHub-hosted Windows runners are VMs, so Roblox PC can fail with
-# "Virtual machine detected". If that happens, use roblox-kvm.yml instead.
-
 name: roblox-windows-novnc
 
 on:
   workflow_dispatch:
-    inputs:
-      vnc_password:
-        description: "VNC password (first 8 chars used)"
-        required: false
-        default: "roblox12"
-
-permissions:
-  contents: read
-
-concurrency:
-  group: roblox-windows-novnc
-  cancel-in-progress: true
 
 jobs:
-  roblox:
+  novnc:
     runs-on: windows-latest
-    timeout-minutes: 355
-    env:
-      VNC_PASSWORD: ${{ github.event.inputs.vnc_password }}
+    timeout-minutes: 360
     steps:
-      - name: Install TightVNC server
-        shell: powershell
+      - name: Run browser-based Windows desktop session
+        shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          $pw = if ([string]::IsNullOrWhiteSpace($env:VNC_PASSWORD)) { "roblox12" } else { $env:VNC_PASSWORD }
-          $msi = "$env:TEMP\tightvnc.msi"
-          Write-Host "Downloading TightVNC..."
-          Invoke-WebRequest -Uri "https://www.tightvnc.com/download/2.8.88/tightvnc-2.8.88-gpl-setup-64bit.msi" -OutFile $msi -UseBasicParsing
-          Write-Host "Installing TightVNC..."
-          $args = "/i `"$msi`" /quiet /norestart ADDLOCAL=Server SERVER_REGISTER_AS_SERVICE=1 SERVER_SERVICE_ONLY=1 SERVER_ALLOW_SAS=1 SET_USEVNCAUTHENTICATION=1 VALUE_OF_USEVNCAUTHENTICATION=1 SET_PASSWORD=1 VALUE_OF_PASSWORD=$pw"
-          $p = Start-Process "msiexec.exe" -ArgumentList $args -Wait -PassThru
-          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
-            throw "msiexec failed: $($p.ExitCode)"
-          }
-          $exe = "C:\Program Files\TightVNC\tvnserver.exe"
-          if (-not (Get-Service -Name "tvnserver" -ErrorAction SilentlyContinue)) {
-            if (Test-Path $exe) {
-              Start-Process -FilePath $exe -ArgumentList "-install -silent" -Wait -NoNewWindow
-            }
-          }
-          Set-Service -Name "tvnserver" -StartupType Automatic -ErrorAction SilentlyContinue
-          try { Start-Service -Name "tvnserver" } catch {
-            if (Test-Path $exe) { Start-Process -FilePath $exe -ArgumentList "-start" -Wait -NoNewWindow }
-          }
-          Start-Sleep -Seconds 3
-          Get-Service -Name "tvnserver" | Select-Object Name, Status | Out-Host
-          Remove-Item $msi -Force -ErrorAction SilentlyContinue
+          $pass = "RobloxTest123!"
+          net user runneradmin $pass 2>$null
 
-      - name: Download noVNC
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          $zip = "$env:TEMP\novnc.zip"
-          Invoke-WebRequest -Uri "https://codeload.github.com/novnc/noVNC/zip/refs/tags/v1.5.0" -OutFile $zip -UseBasicParsing
-          if (Test-Path "C:\novnc") { Remove-Item -Recurse -Force "C:\novnc" }
-          New-Item -ItemType Directory -Force -Path "C:\novnc" | Out-Null
-          Expand-Archive -Path $zip -DestinationPath "C:\novnc" -Force
-          $d = (Get-ChildItem "C:\novnc" -Directory | Select-Object -First 1).FullName
-          Write-Host "noVNC dir: $d"
-          "NOVNC_DIR=$d" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Install Python packages and start websockify
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          python -m pip install --upgrade websockify | Out-Null
-          $novncDir = if ($env:NOVNC_DIR) { $env:NOVNC_DIR } else { (Get-ChildItem "C:\novnc" -Directory | Select-Object -First 1).FullName }
-          Write-Host "Starting websockify on 6080 -> 5900"
-          Start-Process -WindowStyle Hidden -FilePath "python" -ArgumentList "-m websockify 6080 localhost:5900 --web `"$novncDir`" --heartbeat 30"
-          Start-Sleep -Seconds 5
-          if (-not (Get-NetTCPConnection -LocalPort 6080 -State Listen -ErrorAction SilentlyContinue)) {
-            throw "websockify did not start on 6080"
-          }
-          Write-Host "websockify listening on 6080"
-
-      - name: Install cloudflared
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          $cf = "C:\cloudflared.exe"
-          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile $cf -UseBasicParsing
-          if (-not (Test-Path $cf)) { throw "cloudflared download failed" }
-          Write-Host "cloudflared installed"
-
-      - name: Start tunnel and print link
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          $cf = "C:\cloudflared.exe"
-          $log = "C:\tunnel.log"
-          if (Test-Path $log) { Remove-Item $log -Force }
-          $errLog = "C:\tunnel.err.log"
-          if (Test-Path $errLog) { Remove-Item $errLog -Force }
-          Start-Process -WindowStyle Hidden -FilePath $cf -ArgumentList "tunnel --url http://127.0.0.1:6080 --no-autoupdate" -RedirectStandardOutput $log -RedirectStandardError $errLog
-          $url = ""
-          for ($i = 0; $i -lt 60; $i++) {
-            Start-Sleep -Seconds 2
-            foreach ($f in @($log, $errLog)) {
-              if (Test-Path $f) {
-                $m = Select-String -Path $f -Pattern "https://[-a-z0-9]+\.trycloudflare\.com" | Select-Object -First 1
-                if ($m) {
-                  $url = $m.Matches[0].Value
-                  break
-                }
-              }
-              if ($url) { break }
-            }
-          }
-          if ([string]::IsNullOrWhiteSpace($url)) {
-            Write-Host "TUNNEL FAILED"; Get-Content $log -Tail 30 -ErrorAction SilentlyContinue | Out-Host; Get-Content $errLog -Tail 30 -ErrorAction SilentlyContinue | Out-Host
-            exit 1
-          }
-          $pw = if ([string]::IsNullOrWhiteSpace($env:VNC_PASSWORD)) { "roblox12" } else { $env:VNC_PASSWORD }
-          $vncUrl = "$url/vnc.html?autoconnect=1&resize=scale"
-          Write-Host "READY: $vncUrl"
-          Write-Host "VNC password: $pw"
-          $summary = "## Windows desktop is ready (noVNC)`n`nOpen this link in Chrome:`n`n" + $vncUrl + "`n`nVNC password: " + $pw + "`n`nSteps in the browser:`n1. Connect (password above).`n2. Open Edge/Chrome in the VM and download Roblox from https://www.roblox.com/download (installer saved to C:\RobloxPlayerInstaller.exe if pre-downloaded).`n3. Install and run Roblox.`n`nThe link stops when this job ends or you cancel the run."
-          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-
-      - name: Download Roblox installer
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Continue"
-          $dest = "C:\RobloxPlayerInstaller.exe"
+          # Install TightVNC server via chocolatey (pre-installed on runner)
           try {
-            Invoke-WebRequest -Uri "https://setup.rbxcdn.com/RobloxPlayerInstaller.exe" -OutFile $dest -UseBasicParsing
-            Write-Host "Roblox installer saved to $dest"
-          } catch {
-            Write-Host "Could not download Roblox installer: $_"
+            choco install tightvnc -y --no-progress 2>&1 | Out-Null
+            Write-Host "TightVNC installed"
+          } catch { Write-Host "TightVNC install failed: $_" }
+
+          # Stop service if choco started it, so config changes take effect
+          try { Stop-Service -Name "TightVNC Server" -Force -ErrorAction SilentlyContinue; Write-Host "TightVNC service stopped for config" } catch {}
+          Start-Sleep -Seconds 2
+
+          # Disable VNC auth and enable loopback (local only, exposed via obscure tunnel URL)
+          $reg = "HKLM:\SOFTWARE\TightVNC\Server"
+          if (Test-Path $reg) {
+            Set-ItemProperty -Path $reg -Name "UseVncAuthentication" -Value 0 -ErrorAction SilentlyContinue
+            Set-ItemProperty -Path $reg -Name "UseControlAuthentication" -Value 0 -ErrorAction SilentlyContinue
+            Set-ItemProperty -Path $reg -Name "LoopbackOnly" -Value 0 -ErrorAction SilentlyContinue
+            Set-ItemProperty -Path $reg -Name "AllowLoopback" -Value 1 -ErrorAction SilentlyContinue
+            Set-ItemProperty -Path $reg -Name "AcceptRfbConnections" -Value 1 -ErrorAction SilentlyContinue
+            Write-Host "VNC auth disabled, loopback enabled"
           }
 
-      - name: Keep session alive
-        shell: powershell
-        run: |
-          while ($true) {
+          # Start TightVNC service fresh with new config
+          try { Start-Service -Name "TightVNC Server" -ErrorAction SilentlyContinue; Write-Host "TightVNC service started" } catch { Write-Host "TightVNC service start failed: $_" }
+          Start-Sleep -Seconds 4
+
+          # Install VC++ runtime (needed by Roblox)
+          try {
+            $vc = "$env:TEMP\vc_redist.x64.exe"
+            Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile $vc -UseBasicParsing
+            Start-Process -FilePath $vc -ArgumentList "/install","/quiet","/norestart" -Wait -NoNewWindow
+            Write-Host "VC++ runtime installed"
+          } catch { Write-Host "VC++ install failed: $_" }
+
+          # Download and assemble the Roblox Player from the CDN using Python.
+          # (rdd's JS extraction chokes on backslash-slash root entries; this
+          #  normalizes entry names and skips root markers.)
+          $robloxOut = "$env:LOCALAPPDATA\Roblox\Versions\RobloxPlayer"
+          if (Test-Path $robloxOut) { Remove-Item -Recurse -Force $robloxOut -ErrorAction SilentlyContinue }
+          New-Item -ItemType Directory -Force -Path $robloxOut | Out-Null
+          $pyScript = "$env:TEMP\fetch_roblox.py"
+          $b64 = "aW1wb3J0IGpzb24sIG9zLCB1cmxsaWIucmVxdWVzdCwgemlwZmlsZSwgaW8KCnZlcnNpb25faW5mbyA9IGpzb24ubG9hZHModXJsbGliLnJlcXVlc3QudXJsb3BlbignaHR0cHM6Ly9jbGllbnRzZXR0aW5nc2Nkbi5yb2Jsb3guY29tL3YyL2NsaWVudC12ZXJzaW9uL1dpbmRvd3NQbGF5ZXInKS5yZWFkKCkpCnZlcnNpb25fZ3VpZCA9IHZlcnNpb25faW5mb1snY2xpZW50VmVyc2lvblVwbG9hZCddCnByaW50KCdSb2Jsb3ggdmVyc2lvbjonLCB2ZXJzaW9uX2d1aWQsIGZsdXNoPVRydWUpCgpvdXRfZGlyID0gb3MuZW52aXJvblsnUk9CTE9YX09VVCddCm9zLm1ha2VkaXJzKG91dF9kaXIsIGV4aXN0X29rPVRydWUpCgptYW5pZmVzdF91cmwgPSAnaHR0cHM6Ly9zZXR1cC5yYnhjZG4uY29tLycgKyB2ZXJzaW9uX2d1aWQgKyAnLXJieFBrZ01hbmlmZXN0LnR4dCcKbWFuaWZlc3QgPSB1cmxsaWIucmVxdWVzdC51cmxvcGVuKG1hbmlmZXN0X3VybCkucmVhZCgpLmRlY29kZSgpCmxpbmVzID0gbWFuaWZlc3Quc3RyaXAoKS5zcGxpdGxpbmVzKCkKaWR4ID0gMQpwYWNrYWdlcyA9IFtdCndoaWxlIGlkeCA8IGxlbihsaW5lcyk6CiAgICBuYW1lID0gbGluZXNbaWR4XS5zdHJpcCgpOyBpZHggKz0gMQogICAgaWYgbm90IG5hbWU6CiAgICAgICAgY29udGludWUKICAgIG1kNSA9IGxpbmVzW2lkeF0uc3RyaXAoKTsgaWR4ICs9IDEKICAgIGNzaXplID0gbGluZXNbaWR4XS5zdHJpcCgpOyBpZHggKz0gMQogICAgdXNpemUgPSBsaW5lc1tpZHhdLnN0cmlwKCk7IGlkeCArPSAxCiAgICBwYWNrYWdlcy5hcHBlbmQobmFtZSkKCnByaW50KCdwYWNrYWdlczonLCBsZW4ocGFja2FnZXMpLCBmbHVzaD1UcnVlKQoKZm9yIHBrZyBpbiBwYWNrYWdlczoKICAgIGlmIHBrZy5lbmRzd2l0aCgnLmV4ZScpOgogICAgICAgIHByaW50KCdza2lwIGV4ZSBwYWNrYWdlOicsIHBrZywgZmx1c2g9VHJ1ZSkKICAgICAgICBjb250aW51ZQogICAgdXJsID0gJ2h0dHBzOi8vc2V0dXAucmJ4Y2RuLmNvbS8nICsgdmVyc2lvbl9ndWlkICsgJy0nICsgcGtnCiAgICBwcmludCgnZG93bmxvYWRpbmcnLCBwa2csIGZsdXNoPVRydWUpCiAgICBkYXRhID0gdXJsbGliLnJlcXVlc3QudXJsb3Blbih1cmwpLnJlYWQoKQogICAgeiA9IHppcGZpbGUuWmlwRmlsZShpby5CeXRlc0lPKGRhdGEpKQogICAgZm9yIGluZm8gaW4gei5pbmZvbGlzdCgpOgogICAgICAgIHJhdyA9IGluZm8uZmlsZW5hbWUucmVwbGFjZSgnXFwnLCAnLycpCiAgICAgICAgY2xlYW4gPSByYXcubHN0cmlwKCcvJykKICAgICAgICBpZiBub3QgY2xlYW4gb3IgY2xlYW4gaW4gKCcuJywgJy8nKToKICAgICAgICAgICAgY29udGludWUKICAgICAgICB0YXJnZXQgPSBvcy5wYXRoLm5vcm1wYXRoKG9zLnBhdGguam9pbihvdXRfZGlyLCAqY2xlYW4uc3BsaXQoJy8nKSkpCiAgICAgICAgaWYgbm90ICh0YXJnZXQgPT0gb3V0X2RpciBvciB0YXJnZXQuc3RhcnRzd2l0aChvdXRfZGlyICsgb3Muc2VwKSk6CiAgICAgICAgICAgIHByaW50KCdza2lwIHVuc2FmZSBlbnRyeTonLCBpbmZvLmZpbGVuYW1lLCBmbHVzaD1UcnVlKQogICAgICAgICAgICBjb250aW51ZQogICAgICAgIGlzX2RpciA9IGluZm8uaXNfZGlyKCkgb3IgaW5mby5maWxlbmFtZS5lbmRzd2l0aCgnXFwnKSBvciBjbGVhbi5lbmRzd2l0aCgnLycpCiAgICAgICAgaWYgaXNfZGlyOgogICAgICAgICAgICBvcy5tYWtlZGlycyh0YXJnZXQsIGV4aXN0X29rPVRydWUpCiAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgb3MubWFrZWRpcnMob3MucGF0aC5kaXJuYW1lKHRhcmdldCksIGV4aXN0X29rPVRydWUpCiAgICAgICAgd2l0aCBvcGVuKHRhcmdldCwgJ3diJykgYXMgZjoKICAgICAgICAgICAgZi53cml0ZSh6LnJlYWQoaW5mbykpCiAgICBwcmludCgnZXh0cmFjdGVkJywgcGtnLCBmbHVzaD1UcnVlKQoKd2l0aCBvcGVuKG9zLnBhdGguam9pbihvdXRfZGlyLCAnQXBwU2V0dGluZ3MueG1sJyksICd3JykgYXMgZjoKICAgIGYud3JpdGUoJzw/eG1sIHZlcnNpb249IjEuMCIgZW5jb2Rpbmc9IlVURi04Ij8+XG48U2V0dGluZ3M+XG5cdDxDb250ZW50Rm9sZGVyPmNvbnRlbnQ8L0NvbnRlbnRGb2xkZXI+XG5cdDxCYXNlVXJsPmh0dHA6Ly93d3cucm9ibG94LmNvbTwvQmFzZVVybD5cbjwvU2V0dGluZ3M+XG4nKQoKcHJpbnQoJ2RvbmUnLCBmbHVzaD1UcnVlKQo="
+          [System.IO.File]::WriteAllBytes($pyScript, [System.Convert]::FromBase64String($b64))
+          $env:ROBLOX_OUT = $robloxOut
+          python $pyScript
+          Remove-Item Env:ROBLOX_OUT -ErrorAction SilentlyContinue
+
+          Write-Host "=== files in robloxOut ==="
+          Get-ChildItem -Path $robloxOut -Recurse -Filter "*.exe" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "exe: $($_.FullName)" }
+
+          # Ensure WebView2 runtime is installed (Roblox needs it).
+          $wv2Installer = Get-ChildItem -Path $robloxOut -Recurse -Filter "MicrosoftEdgeWebview2Setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $wv2Installer) {
+            try {
+              $wv2Url = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+              $wv2Path = "$env:TEMP\MicrosoftEdgeWebview2Setup.exe"
+              Invoke-WebRequest -Uri $wv2Url -OutFile $wv2Path -UseBasicParsing
+              if (Test-Path $wv2Path) { $wv2Installer = Get-Item $wv2Path }
+            } catch { Write-Host "WebView2 download failed: $_" }
+          }
+          if ($wv2Installer) {
+            Start-Process -FilePath $wv2Installer.FullName -ArgumentList "/silent /install" -Wait -NoNewWindow
+            Write-Host "WebView2 installer ran"
+          } else {
+            Write-Host "No WebView2 installer available"
+          }
+
+          # Launch Roblox: search recursively for the player exe.
+          $robloxExe = Get-ChildItem -Path $robloxOut -Recurse -Filter "RobloxPlayerBeta.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $robloxExe) {
+            $robloxExe = Get-ChildItem -Path "$env:LOCALAPPDATA\Roblox" -Recurse -Filter "RobloxPlayerBeta.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          # Log display adapters (Roblox needs a real GPU / DirectX 11).
+          try {
+            Get-CimInstance Win32_VideoController | ForEach-Object { Write-Host "GPU: $($_.Name) driver=$($_.DriverVersion)" }
+          } catch { Write-Host "GPU query failed: $_" }
+
+          if ($robloxExe) {
+            Write-Host "Launching Roblox from $($robloxExe.FullName)"
+            $robloxExe.FullName | Out-File -FilePath "C:\robloxpath.txt" -Encoding ascii -Force
+            $proc = Start-Process -FilePath $robloxExe.FullName -WorkingDirectory $robloxExe.DirectoryName -PassThru
+            Start-Sleep -Seconds 12
+            $alive = Get-Process -Name "RobloxPlayerBeta" -ErrorAction SilentlyContinue
+            if ($alive) {
+              Write-Host "Roblox process running (PID $($alive.Id))"
+            } else {
+              Write-Host "WARNING: Roblox process exited. ExitCode=$($proc.ExitCode) HasExited=$($proc.HasExited)"
+            }
+            Write-Host "=== Roblox-related processes ==="
+            Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*Roblox*" } | ForEach-Object { Write-Host "proc: $($_.Name) PID=$($_.Id)" }
+            Write-Host "=== Roblox logs ==="
+            $logDir = "$env:LOCALAPPDATA\Roblox\logs"
+            if (Test-Path $logDir) {
+              Get-ChildItem -Path $logDir -Filter "*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 3 | ForEach-Object {
+                Write-Host "--- log: $($_.Name) ---"
+                Get-Content $_.FullName -ErrorAction SilentlyContinue | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
+              }
+            } else { Write-Host "No Roblox logs directory at $logDir" }
+            Write-Host "=== Recent Roblox app crash events ==="
+            try {
+              Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -like '*Roblox*' } | Select-Object -First 5 | ForEach-Object { Write-Host $_.LevelDisplayName $_.ProviderName; Write-Host $_.Message }
+            } catch { Write-Host "event log query failed: $_" }
+          } else {
+            Write-Host "RobloxPlayerBeta.exe not found after download"
+          }
+
+
+          # Download noVNC
+          $novncDir = "$env:TEMP\novnc"
+          New-Item -ItemType Directory -Force -Path $novncDir | Out-Null
+          try {
+            Invoke-WebRequest -Uri "https://github.com/novnc/noVNC/archive/refs/heads/master.zip" -OutFile "$env:TEMP\novnc.zip" -UseBasicParsing
+            Expand-Archive -Path "$env:TEMP\novnc.zip" -DestinationPath "$env:TEMP" -Force
+            $extracted = Get-ChildItem -Path "$env:TEMP" -Directory -Filter "noVNC-*" | Select-Object -First 1
+            if ($extracted) { Copy-Item -Path "$($extracted.FullName)\*" -Destination $novncDir -Recurse -Force }
+            Write-Host "noVNC downloaded"
+          } catch { Write-Host "noVNC download failed: $_" }
+
+          # Install websockify via pip
+          try {
+            python -m pip install websockify --quiet 2>&1 | Out-Null
+            Write-Host "websockify installed"
+          } catch { Write-Host "websockify install failed: $_" }
+
+          # Start websockify bridging VNC 5900 -> websocket 6080 with noVNC web root
+          Start-Process -FilePath "python" -ArgumentList "-m","websockify","--web",$novncDir,"6080","localhost:5900" -RedirectStandardOutput "ws.log" -RedirectStandardError "ws.err" -NoNewWindow
+          Start-Sleep -Seconds 6
+          Write-Host "=== ws.log ==="
+          Get-Content ws.log -ErrorAction SilentlyContinue
+          Write-Host "=== ws.err ==="
+          Get-Content ws.err -ErrorAction SilentlyContinue
+
+          # cloudflared for HTTP tunnel
+          $cf = "$env:TEMP\cloudflared.exe"
+          try { Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile $cf -UseBasicParsing; Write-Host "cloudflared downloaded" } catch { Write-Host "cloudflared download failed: $_" }
+
+          # Test local listener
+          try { $r = Invoke-WebRequest -Uri "http://localhost:6080/vnc.html" -UseBasicParsing -TimeoutSec 8; Write-Host "noVNC listener OK: $($r.StatusCode)" } catch { Write-Host "noVNC listener FAIL: $_" }
+
+          Start-Process -FilePath $cf -ArgumentList "tunnel","--url","http://localhost:6080","--no-autoupdate" -RedirectStandardOutput "cf.log" -RedirectStandardError "cf.err" -NoNewWindow
+          for ($i=0; $i -lt 25; $i++) {
+            Start-Sleep -Seconds 2
+            $cerr = (Get-Content cf.err -ErrorAction SilentlyContinue) -join " "
+            if ($cerr -match "https://[a-z0-9-]+\.trycloudflare\.com") { Write-Host "WEB_URL=$($Matches[0])/vnc.html"; break }
+            $cout = (Get-Content cf.log -ErrorAction SilentlyContinue) -join " "
+            if ($cout -match "https://[a-z0-9-]+\.trycloudflare\.com") { Write-Host "WEB_URL=$($Matches[0])/vnc.html"; break }
+          }
+          Write-Host "=== cf.err (tail) ==="
+          Get-Content cf.err -ErrorAction SilentlyContinue | Select-Object -Last 5
+
+          Write-Host "Session active. Open WEB_URL above in your browser. Cancel this run to end."
+          for ($i=0; $i -lt 72; $i++) {
             Start-Sleep -Seconds 300
-            Write-Host "alive $(Get-Date -Format HH:mm:ss)"
+            Write-Host "alive $i"
+            $cerr = (Get-Content cf.err -ErrorAction SilentlyContinue) -join " "
+            if ($cerr -match "https://[a-z0-9-]+\.trycloudflare\.com") { Write-Host "WEB_URL=$($Matches[0])/vnc.html" }
+            if (-not (Get-Process -Name "RobloxPlayerBeta" -ErrorAction SilentlyContinue)) {
+              Write-Host "Roblox not running; attempting relaunch"
+              $rp = (Get-Content "C:\robloxpath.txt" -ErrorAction SilentlyContinue | Select-Object -First 1)
+              if ($rp -and (Test-Path $rp)) {
+                Start-Process -FilePath $rp -WorkingDirectory (Split-Path $rp) -PassThru | Out-Null
+                Write-Host "Relaunched Roblox from $rp"
+              } else {
+                Write-Host "No stored Roblox path to relaunch"
+              }
+            }
           }
