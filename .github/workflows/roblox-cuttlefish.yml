@@ -245,6 +245,74 @@ jobs:
           adb -s "$SERIAL" shell 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
           adb -s "$SERIAL" push /tmp/ClientAppSettings.json /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json 2>/dev/null || true
 
+      - name: Fix Android internet
+        run: |
+          set -u
+          SERIAL="${SERIAL:-127.0.0.1:6520}"
+          A() { adb -s "$SERIAL" "$@"; }
+
+          echo "=== host network ==="
+          ip -br addr 2>/dev/null | grep -E 'cvd|^eth|^ens' || true
+          systemctl is-active cuttlefish-host-resources 2>/dev/null || echo "host-resources: not active"
+
+          # Cuttlefish routes guest traffic through tap devices and needs NAT.
+          # The helper service uses nftables; also add plain iptables NAT for
+          # all Cuttlefish subnets in case the helper rules are missing.
+          sudo sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+          if ! sudo iptables -t nat -C POSTROUTING -s 192.168.0.0/16 -j MASQUERADE 2>/dev/null; then
+            sudo iptables -t nat -I POSTROUTING -s 192.168.0.0/16 -j MASQUERADE 2>&1 || true
+          fi
+          sudo iptables -C FORWARD -s 192.168.0.0/16 -j ACCEPT 2>/dev/null || sudo iptables -I FORWARD -s 192.168.0.0/16 -j ACCEPT 2>&1 || true
+          sudo iptables -C FORWARD -d 192.168.0.0/16 -j ACCEPT 2>/dev/null || sudo iptables -I FORWARD -d 192.168.0.0/16 -j ACCEPT 2>&1 || true
+          sudo iptables -t nat -S POSTROUTING 2>/dev/null | head -n 10 || true
+
+          A connect 127.0.0.1:6520 >/dev/null 2>&1 || true
+          A wait-for-device || true
+
+          echo "=== guest network before ==="
+          A shell 'ip -br addr 2>/dev/null; echo; ip route 2>/dev/null' | tr -d '\r' || true
+          A shell 'cmd wifi status 2>/dev/null | head -n 4' | tr -d '\r' || true
+
+          # Radios on, no airplane mode, no captive-portal blocking.
+          A shell 'cmd connectivity airplane-mode disable' >/dev/null 2>&1 || true
+          A shell 'settings put global airplane_mode_on 0' >/dev/null 2>&1 || true
+          A shell 'settings put global captive_portal_mode 0' >/dev/null 2>&1 || true
+          A shell 'settings put global wifi_on 1' >/dev/null 2>&1 || true
+          A shell 'svc wifi enable' >/dev/null 2>&1 || true
+          A shell 'svc data enable' >/dev/null 2>&1 || true
+          sleep 3
+
+          # The built-in Cuttlefish access point has no password.
+          A shell 'cmd wifi connect-network AndroidWifi open' 2>&1 | tr -d '\r' || true
+          sleep 8
+
+          # Public DNS. Cuttlefish's DHCP can hand out a DNS server that the
+          # runner's network drops, so set resolvers directly on the network.
+          A shell 'settings put global private_dns_mode off' >/dev/null 2>&1 || true
+          A shell 'settings put global private_dns_specifier ""' >/dev/null 2>&1 || true
+          NETID=$(A shell 'dumpsys connectivity 2>/dev/null | grep -m1 -o "Active default network: [0-9]*" | grep -o "[0-9]*"' 2>/dev/null | tr -d '\r')
+          echo "active network id: ${NETID:-none}"
+          if [ -n "${NETID:-}" ]; then
+            A shell "cmd netd resolver setnetdns $NETID '' 1.1.1.1 8.8.8.8" 2>&1 | tr -d '\r' || true
+            A shell "ndc resolver setnetdns $NETID '' 1.1.1.1 8.8.8.8" >/dev/null 2>&1 || true
+          fi
+
+          echo "=== guest network after ==="
+          A shell 'ip -br addr 2>/dev/null; echo; ip route 2>/dev/null; echo' | tr -d '\r' || true
+          A shell 'dumpsys connectivity 2>/dev/null | grep -m2 -E "Active default network|VALIDATED|INTERNET"' | tr -d '\r' || true
+          # Test IP reachability and DNS name resolution separately.
+          if A shell 'ping -c 1 -W 4 1.1.1.1' >/dev/null 2>&1; then
+            echo "NET: IP reachable (1.1.1.1)"
+          else
+            echo "NET: IP ping failed (ICMP may be filtered; DNS test still counts)"
+          fi
+          if A shell 'ping -c 1 -W 4 roblox.com' 2>&1 | tr -d '\r' | grep -q 'PING roblox.com'; then
+            echo "NET: DNS works (roblox.com resolved)"
+          else
+            echo "NET: DNS FAILED"
+            A shell 'ping -c 1 -W 4 roblox.com' 2>&1 | tr -d '\r' | head -n 3 || true
+          fi
+
       - name: Start stream and public link
         run: |
           set -u
