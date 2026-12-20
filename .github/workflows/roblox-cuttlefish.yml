@@ -141,39 +141,45 @@ jobs:
           # setup: software rendering (guest_swiftshader) and no crosvm
           # sandbox (the runner restricts user namespaces). Run as the runner
           # user under the kvm and cvdnetwork groups, not as root.
-          cat > "$CF/start.sh" <<EOF
+          echo "runner groups: $(id -nG)"
+          # Two GPU modes. First ANGLE with host SwiftShader (better texture
+          # support than guest SwiftShader). If it does not boot in 5 minutes,
+          # stop it and fall back to guest SwiftShader, which already worked.
+          BOOTED=0
+          for GPU in gfxstream_guest_angle_host_swiftshader guest_swiftshader; do
+            cat > "$CF/start.sh" <<EOF
           #!/bin/bash
           cd "$CF"
           export HOME="$CF"
           exec ./bin/launch_cvd -daemon --report_anonymous_usage_stats=n \
             -memory_mb=4096 -cpus=4 \
-            -gpu_mode=guest_swiftshader \
+            -gpu_mode=$GPU \
             -enable_sandbox=false \
             -start_webrtc=false
           EOF
-          chmod +x "$CF/start.sh"
-          echo "runner groups: $(id -nG)"
-          sg kvm -c "sg cvdnetwork -c '$CF/start.sh'" > /tmp/launch.log 2>&1 || { echo "launch_cvd failed"; cat /tmp/launch.log; exit 1; }
-          echo "--- launch log ---"
-          cat /tmp/launch.log
-          sleep 5
-
-          # Wait for the Cuttlefish device to show up over ADB and finish boot.
-          BOOTED=0
-          for i in $(seq 1 150); do
-            adb connect 127.0.0.1:6520 >/dev/null 2>&1 || true
-            adb devices | grep -qE '127\.0\.0\.1:6520[[:space:]]+device' && {
-              if adb -s 127.0.0.1:6520 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
+            chmod +x "$CF/start.sh"
+            echo "--- trying gpu mode: $GPU ---"
+            sg kvm -c "sg cvdnetwork -c '$CF/start.sh'" > /tmp/launch.log 2>&1 || echo "launch_cvd returned an error for $GPU"
+            cat /tmp/launch.log || true
+            sleep 5
+            for i in $(seq 1 60); do
+              adb connect 127.0.0.1:6520 >/dev/null 2>&1 || true
+              if adb devices | grep -qE '127\.0\.0\.1:6520[[:space:]]+device' \
+                && adb -s 127.0.0.1:6520 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
                 BOOTED=1
-                echo "booted after $((i*5))s"
+                echo "booted with $GPU after $((i*5))s"
                 break
               fi
-            }
-            if [ $((i % 12)) -eq 0 ]; then
-              echo "still waiting for Cuttlefish boot... attempt $i"
-              adb devices || true
-              tail -n 4 /tmp/launch.log || true
-            fi
+              if [ $((i % 12)) -eq 0 ]; then
+                echo "still waiting for Cuttlefish boot ($GPU)... attempt $i"
+                adb devices || true
+                tail -n 4 /tmp/launch.log || true
+              fi
+              sleep 5
+            done
+            [ "$BOOTED" = "1" ] && break
+            echo "gpu mode $GPU did not boot in 300s - stopping it and trying the next mode"
+            ( cd "$CF" && ./bin/stop_cvd ) >/dev/null 2>&1 || true
             sleep 5
           done
           adb devices || true
@@ -202,6 +208,17 @@ jobs:
             adb -s "$SERIAL" shell settings put global "$k" 0 || true
           done
           adb -s "$SERIAL" shell svc power stayon true || true
+          # No lock screen: disable it, wake the device, and swipe it away so
+          # apps open straight away without an unlock step.
+          adb -s "$SERIAL" shell locksettings set-disabled true || true
+          adb -s "$SERIAL" shell settings put secure lock_screen_lock_after_timeout 2147483647 || true
+          adb -s "$SERIAL" shell settings put secure lockscreen.disabled 1 || true
+          adb -s "$SERIAL" shell settings put system screen_off_timeout 2147483647 || true
+          adb -s "$SERIAL" shell settings put global stay_on_while_plugged_in 7 || true
+          adb -s "$SERIAL" shell input keyevent KEYCODE_WAKEUP || true
+          adb -s "$SERIAL" shell wm dismiss-keyguard || true
+          adb -s "$SERIAL" shell input keyevent 82 || true
+          adb -s "$SERIAL" shell input swipe 400 800 400 200 100 || true
           adb -s "$SERIAL" shell settings put global disable_window_blurs 1 || true
           adb -s "$SERIAL" shell settings put secure reduce_transparency 1 || true
           adb -s "$SERIAL" shell settings put secure immersive_mode_confirmations confirmed || true
@@ -322,6 +339,12 @@ jobs:
           set -u
           SERIAL="${SERIAL:-127.0.0.1:6520}"
           W="${W:-640}"; H="${H:-360}"
+          # Unlock before launch: wake, dismiss keyguard, swipe up if needed.
+          adb -s "$SERIAL" shell locksettings set-disabled true >/dev/null 2>&1 || true
+          adb -s "$SERIAL" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+          adb -s "$SERIAL" shell wm dismiss-keyguard >/dev/null 2>&1 || true
+          adb -s "$SERIAL" shell input keyevent 82 >/dev/null 2>&1 || true
+          adb -s "$SERIAL" shell input swipe $((W/2)) $((H*3/4)) $((W/2)) $((H/8)) 100 >/dev/null 2>&1 || true
           adb -s "$SERIAL" shell monkey -p com.roblox.client -c android.intent.category.LAUNCHER 1 2>&1 || true
           sleep 15
           adb -s "$SERIAL" shell pidof com.roblox.client && echo "Roblox running" || echo "Roblox not running"
@@ -375,17 +398,36 @@ jobs:
             exit 1
           fi
 
+          # --- WASD + space bridge -----------------------------------------
+          # The page script turns WASD/arrows into a finger on Roblox's
+          # on-screen thumbstick and space into a finger on jump. keyd (8001)
+          # is the phone-side fallback. proxy (8000) puts the stream and the
+          # bridge on one port, so one tunnel serves both.
+          { echo "window.__KEYURL=''; window.__DEVW=${W}; window.__DEVH=${H};"; cat scripts/keys.js; } \
+            > /tmp/ws-scrcpy/dist/public/keys.js
+          PAGE=/tmp/ws-scrcpy/dist/public/index.html
+          grep -q 'src="keys.js"' "$PAGE" \
+            || perl -0pi -e 's#</body>#<script src="keys.js"></script></body>#' "$PAGE"
+          grep -q 'src="keys.js"' "$PAGE" || echo '<script src="keys.js"></script>' >> "$PAGE"
+          sed "s/localhost:5555/${SERIAL}/g" scripts/keyd.js > /tmp/keyd.js
+          sed "s/localhost:5555/${SERIAL}/g" scripts/proxy.js > /tmp/proxy.js
+
           printf 'server:\n  - secure: false\n    port: 8002\n' > /tmp/ws-config.yml
           ( while true; do ( cd /tmp/ws-scrcpy/dist && WS_SCRCPY_CONFIG=/tmp/ws-config.yml node index.js ); echo "ws-scrcpy exited ($?), restarting"; sleep 2; done ) > /tmp/ws.log 2>&1 &
+          ( while true; do DEV_W="${W}" DEV_H="${H}" node /tmp/keyd.js; echo "keyd exited ($?), restarting"; sleep 2; done ) > /tmp/keyd.log 2>&1 &
+          ( while true; do node /tmp/proxy.js; echo "proxy exited ($?), restarting"; sleep 2; done ) > /tmp/proxy.log 2>&1 &
 
           for i in $(seq 1 60); do
-            curl -fsS --max-time 5 http://127.0.0.1:8002/ >/dev/null 2>&1 && { echo "stream ready"; break; }
+            curl -fsS --max-time 5 http://127.0.0.1:8000/ >/dev/null 2>&1 && { echo "stream ready"; break; }
             sleep 2
           done
-          curl -fsS --max-time 5 http://127.0.0.1:8002/ >/dev/null 2>&1 || { echo "ws-scrcpy did not start"; tail -n 30 /tmp/ws.log; exit 1; }
+          curl -fsS --max-time 5 http://127.0.0.1:8000/ >/dev/null 2>&1 || { echo "ws-scrcpy did not start"; tail -n 30 /tmp/ws.log /tmp/proxy.log; exit 1; }
+          curl -fsS --max-time 5 http://127.0.0.1:8000/health >/dev/null 2>&1 \
+            && echo "WASD + SPACE bridge ready (keyd + proxy on 8000)" \
+            || echo "WASD: keyd not responding - only page touches will work"
           tail -n 10 /tmp/ws.log || true
 
-          cloudflared tunnel --url http://127.0.0.1:8002 --no-autoupdate >/tmp/tunnel.log 2>&1 &
+          cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate >/tmp/tunnel.log 2>&1 &
           URL=""
           for i in $(seq 1 60); do
             URL=$(grep -oE 'https://[-a-z0-9]+\.trycloudflare\.com' /tmp/tunnel.log | head -n1 || true)
