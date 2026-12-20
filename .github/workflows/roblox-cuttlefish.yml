@@ -149,10 +149,10 @@ jobs:
           # keeps rendering in the guest and should keep textures correct.
           # If it does not boot, fall back to host lavapipe, then host
           # SwiftShader (both render textures correctly), then guest
-          # SwiftShader. Host modes get 3 guest CPUs so the host renderer has
+          # SwiftShader. Host modes get 2 guest CPUs so the host renderer has
           # CPU left; guest modes get 4.
           BOOTED=0
-          for SPEC in guest_lavapipe:240:4 gfxstream_guest_angle_host_lavapipe:180:3 gfxstream_guest_angle_host_swiftshader:300:3 guest_swiftshader:300:4; do
+          for SPEC in guest_lavapipe:30:4 gfxstream_guest_angle_host_lavapipe:180:2 gfxstream_guest_angle_host_swiftshader:300:2 guest_swiftshader:300:4; do
             GPU="$(echo "$SPEC" | cut -d: -f1)"
             WAIT="$(echo "$SPEC" | cut -d: -f2)"
             CPUS="$(echo "$SPEC" | cut -d: -f3)"
@@ -170,7 +170,7 @@ jobs:
             echo "--- trying gpu mode: $GPU ($WAIT s, $CPUS cpus) ---"
             sg kvm -c "sg cvdnetwork -c '$CF/start.sh'" > /tmp/launch.log 2>&1 || echo "launch_cvd returned an error for $GPU"
             cat /tmp/launch.log || true
-            if grep -qi 'Invalid gpu_mode' /tmp/launch.log; then
+            if grep -qiE 'Invalid gpu_mode|does not support (Lavapipe|Gfxstream)|not claim support' /tmp/launch.log; then
               echo "launch_cvd does not know $GPU - trying next mode"
               ( cd "$CF" && ./bin/stop_cvd ) >/dev/null 2>&1 || true
               sleep 3
@@ -273,7 +273,7 @@ jobs:
           # voxelizer (it turns world lighting black), do NOT force OpenGL
           # (textures break), and do NOT force texture quality to 0 (textures
           # go black). Only lower quality level, MSAA, grass, shadows and FPS.
-          FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDisableDPIScale":"True","DFIntTaskSchedulerTargetFps":"30","FIntRenderShadowIntensity":"0","FFlagDebugDisableTelemetry2":"True"}'
+          FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDisableDPIScale":"True","DFIntTaskSchedulerTargetFps":"24","FIntRenderShadowIntensity":"0","FFlagDebugDisableTelemetry2":"True"}'
           printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
           adb -s "$SERIAL" root >/dev/null 2>&1 || true
           sleep 3
@@ -381,8 +381,8 @@ jobs:
 
           # ws-scrcpy's default player settings are small (0.5 Mbps, 24fps,
           # 480x480 bound). Set the real values in the source before the build.
-          FPS=30
-          VIDEO_BITRATE=2000000
+          FPS=24
+          VIDEO_BITRATE=1500000
           export FPS VIDEO_BITRATE
           for f in MsePlayer WebCodecsPlayer; do
             perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 2, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
