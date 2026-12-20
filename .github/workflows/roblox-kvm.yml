@@ -190,6 +190,20 @@ jobs:
           adb shell 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
           adb push /tmp/ClientAppSettings.json /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json 2>/dev/null || true
 
+      - name: Test Roblox launch on emulator
+        run: |
+          set -u
+          export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
+          export PATH="$ANDROID_SDK_ROOT/platform-tools:$PATH"
+          adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.roblox.client 2>&1 || true
+          sleep 20
+          echo "=== roblox pid ==="
+          adb shell pidof com.roblox.client || echo "NO PID - Roblox not running"
+          echo "=== logcat (roblox/crash) ==="
+          adb logcat -d 2>/dev/null | grep -iE "roblox|AndroidRuntime|FATAL|crash|emulator|detected" | tail -n 40 || true
+          adb shell am force-stop com.roblox.client 2>/dev/null || true
+          sleep 2
+
       - name: Start stream and public link
         run: |
           set -u
