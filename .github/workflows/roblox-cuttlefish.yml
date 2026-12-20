@@ -271,7 +271,7 @@ jobs:
           # voxelizer (it turns world lighting black), do NOT force OpenGL
           # (textures break), and do NOT force texture quality to 0 (textures
           # go black). Only lower quality level, MSAA, grass, shadows and FPS.
-          FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDisableDPIScale":"True","DFIntTaskSchedulerTargetFps":"20","FIntRenderShadowIntensity":"0","FFlagDebugDisableTelemetry2":"True"}'
+          FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDisableDPIScale":"True","DFIntTaskSchedulerTargetFps":"15","FIntRenderShadowIntensity":"0","FFlagDebugDisableTelemetry2":"True"}'
           printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
           adb -s "$SERIAL" root >/dev/null 2>&1 || true
           sleep 3
@@ -379,8 +379,8 @@ jobs:
 
           # ws-scrcpy's default player settings are small (0.5 Mbps, 24fps,
           # 480x480 bound). Set the real values in the source before the build.
-          FPS=20
-          VIDEO_BITRATE=1000000
+          FPS=15
+          VIDEO_BITRATE=800000
           export FPS VIDEO_BITRATE
           for f in MsePlayer WebCodecsPlayer; do
             perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 2, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
