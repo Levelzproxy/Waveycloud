@@ -25,9 +25,9 @@ on:
   workflow_dispatch:
     inputs:
       resolution:
-        description: "Screen size: 480x270 (default, fastest), 640x360"
+        description: "Screen size: 854x480 (default, fastest), 640x360"
         required: false
-        default: "480x270"
+        default: "854x480"
 
 permissions:
   contents: read
@@ -87,8 +87,8 @@ jobs:
           # Group changes need a new login, so add root/runner now; sudo reads
           # the group list again for the launch step below.
           sudo groupadd -f cvdnetwork || true
-          sudo usermod -aG cvdnetwork,kvm root || true
-          sudo usermod -aG cvdnetwork,kvm "$USER" || true
+          sudo usermod -aG kvm,cvdnetwork,render root || true
+          sudo usermod -aG kvm,cvdnetwork,render "$USER" || true
           echo "root groups: $(sudo id -nG)"
 
           # A reboot would normally load kernel modules, udev rules and group
@@ -98,6 +98,7 @@ jobs:
           done
           sudo udevadm control --reload-rules || true
           sudo udevadm trigger || true
+          sudo chmod 666 /dev/vhost-vsock /dev/vhost-net /dev/net/tun /dev/vsock /dev/uhid /dev/uinput 2>/dev/null || true
           sudo systemctl restart cuttlefish-host-resources 2>/dev/null || true
           echo "--- cuttlefish host resources ---"
           systemctl status cuttlefish-host-resources --no-pager 2>/dev/null | head -15 || true
@@ -136,26 +137,23 @@ jobs:
           ls "$CF" | head -40
           ls "$CF/bin/launch_cvd" || { echo "launch_cvd missing"; exit 1; }
 
-          RES="${RES_INPUT:-480x270}"
-          W="${RES%x*}"; H="${RES#*x}"
-          case "$W$H" in ''|*[!0-9]*) W=480; H=270 ;; esac
-          echo "W=$W" >> "$GITHUB_ENV"; echo "H=$H" >> "$GITHUB_ENV"
-          echo "Screen: ${W}x${H}"
-
+          # Use the same flags as a known-working GitHub Actions Cuttlefish
+          # setup: software rendering (guest_swiftshader) and no crosvm
+          # sandbox (the runner restricts user namespaces). Run as the runner
+          # user under the kvm and cvdnetwork groups, not as root.
           cat > "$CF/start.sh" <<EOF
           #!/bin/bash
           cd "$CF"
           export HOME="$CF"
-          ./bin/launch_cvd --daemon --report_anonymous_usage_stats=n \
-            --x_res=${W} --y_res=${H} --dpi=160 \
-            --cpus=4 --memory_mb=8192 \
-            --start_webrtc=false --num_instances=1
+          exec ./bin/launch_cvd -daemon --report_anonymous_usage_stats=n \
+            -memory_mb=4096 -cpus=4 \
+            -gpu_mode=guest_swiftshader \
+            -enable_sandbox=false \
+            -start_webrtc=false
           EOF
           chmod +x "$CF/start.sh"
-          # Confirm the launch user (root via sudo) is in cvdnetwork.
-          sudo id -nG | tr ' ' '\n' | grep -qx cvdnetwork || sudo usermod -aG cvdnetwork,kvm root
-          echo "launch groups: $(sudo id -nG)"
-          sudo "$CF/start.sh" > /tmp/launch.log 2>&1 || { echo "launch_cvd failed"; cat /tmp/launch.log; exit 1; }
+          echo "runner groups: $(id -nG)"
+          sg kvm -c "sg cvdnetwork -c '$CF/start.sh'" > /tmp/launch.log 2>&1 || { echo "launch_cvd failed"; cat /tmp/launch.log; exit 1; }
           echo "--- launch log ---"
           cat /tmp/launch.log
           sleep 5
@@ -182,6 +180,10 @@ jobs:
           if [ "$BOOTED" != "1" ]; then
             echo "CUTTLEFISH BOOT FAILED"
             echo "--- launch log tail ---"; tail -n 80 /tmp/launch.log || true
+            echo "--- launcher log ---"; tail -n 80 "$CF/cuttlefish/instances/cvd-1/logs/launcher.log" 2>/dev/null || true
+            echo "--- kernel log ---"; tail -n 40 "$CF/cuttlefish/instances/cvd-1/kernel.log" 2>/dev/null | tr -d '\000' || true
+            echo "--- logcat ---"; tail -n 40 "$CF/cuttlefish/instances/cvd-1/logs/logcat" 2>/dev/null || true
+            echo "--- crosvm logs ---"; ls "$CF/cuttlefish/instances/cvd-1/logs/" 2>/dev/null || true
             echo "--- processes ---"; ps aux | grep -E 'cvd|crosvm|launch_cvd' | grep -v grep || true
             exit 1
           fi
@@ -204,7 +206,13 @@ jobs:
           adb -s "$SERIAL" shell settings put secure reduce_transparency 1 || true
           adb -s "$SERIAL" shell settings put secure immersive_mode_confirmations confirmed || true
           adb -s "$SERIAL" shell settings put global policy_control 'immersive.full=*' || true
-          # Landscape phone.
+          # Landscape phone at a light software-rendered size.
+          RES="${RES_INPUT:-854x480}"
+          W="${RES%x*}"; H="${RES#*x}"
+          case "$W$H" in ''|*[!0-9]*) W=854; H=480 ;; esac
+          echo "W=$W" >> "$GITHUB_ENV"; echo "H=$H" >> "$GITHUB_ENV"
+          adb -s "$SERIAL" shell wm size "${W}x${H}" || true
+          adb -s "$SERIAL" shell wm density 160 || true
           adb -s "$SERIAL" shell settings put system accelerometer_rotation 0 || true
           adb -s "$SERIAL" shell settings put system user_rotation 1 || true
 
@@ -233,6 +241,7 @@ jobs:
           printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
           adb -s "$SERIAL" root >/dev/null 2>&1 || true
           sleep 3
+          adb -s "$SERIAL" wait-for-device || true
           adb -s "$SERIAL" shell 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
           adb -s "$SERIAL" push /tmp/ClientAppSettings.json /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json 2>/dev/null || true
 
@@ -240,8 +249,8 @@ jobs:
         run: |
           set -u
           SERIAL="${SERIAL:-127.0.0.1:6520}"
-          W="${W:-480}"; H="${H:-270}"
-          adb -s "$SERIAL" shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.roblox.client 2>&1 || true
+          W="${W:-854}"; H="${H:-480}"
+          adb -s "$SERIAL" shell monkey -p com.roblox.client -c android.intent.category.LAUNCHER 1 2>&1 || true
           sleep 15
           adb -s "$SERIAL" shell pidof com.roblox.client && echo "Roblox running" || echo "Roblox not running"
 
