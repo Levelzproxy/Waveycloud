@@ -25,9 +25,9 @@ on:
   workflow_dispatch:
     inputs:
       resolution:
-        description: "Screen size: 480x270 (default, fastest), 640x360, 854x480"
+        description: "Screen size: 640x360 (default), 854x480"
         required: false
-        default: "480x270"
+        default: "640x360"
 
 permissions:
   contents: read
@@ -143,30 +143,39 @@ jobs:
           # sandbox (the runner restricts user namespaces). Run as the runner
           # user under the kvm and cvdnetwork groups, not as root.
           echo "runner groups: $(id -nG)"
-          # ANGLE in the guest with rendering on the host keeps textures
-          # correct. Host lavapipe (Mesa Vulkan) is faster than host
-          # SwiftShader, so try it first. Host SwiftShader is the proven
-          # mode: it booted and textures rendered, but it was slow. Guest
-          # SwiftShader is the last fallback (boots, black world).
-          # Guest gets 3 CPUs so the host software renderer has CPU left.
+          # Guest rendering is fastest: no per-frame calls to the host.
+          # guest_swiftshader was fast but drew the world black. Try
+          # guest_lavapipe first (ANGLE + Mesa lavapipe inside the guest): it
+          # keeps rendering in the guest and should keep textures correct.
+          # If it does not boot, fall back to host lavapipe, then host
+          # SwiftShader (both render textures correctly), then guest
+          # SwiftShader. Host modes get 3 guest CPUs so the host renderer has
+          # CPU left; guest modes get 4.
           BOOTED=0
-          for SPEC in gfxstream_guest_angle_host_lavapipe:180 gfxstream_guest_angle_host_swiftshader:300 guest_swiftshader:300; do
-            GPU="${SPEC%:*}"
-            WAIT="${SPEC#*:}"
+          for SPEC in guest_lavapipe:240:4 gfxstream_guest_angle_host_lavapipe:180:3 gfxstream_guest_angle_host_swiftshader:300:3 guest_swiftshader:300:4; do
+            GPU="$(echo "$SPEC" | cut -d: -f1)"
+            WAIT="$(echo "$SPEC" | cut -d: -f2)"
+            CPUS="$(echo "$SPEC" | cut -d: -f3)"
             cat > "$CF/start.sh" <<EOF
           #!/bin/bash
           cd "$CF"
           export HOME="$CF"
           exec ./bin/launch_cvd -daemon --report_anonymous_usage_stats=n \
-            -memory_mb=4096 -cpus=3 \
+            -memory_mb=4096 -cpus=$CPUS \
             -gpu_mode=$GPU \
             -enable_sandbox=false \
             -start_webrtc=false
           EOF
             chmod +x "$CF/start.sh"
-            echo "--- trying gpu mode: $GPU ($WAIT s) ---"
+            echo "--- trying gpu mode: $GPU ($WAIT s, $CPUS cpus) ---"
             sg kvm -c "sg cvdnetwork -c '$CF/start.sh'" > /tmp/launch.log 2>&1 || echo "launch_cvd returned an error for $GPU"
             cat /tmp/launch.log || true
+            if grep -qi 'Invalid gpu_mode' /tmp/launch.log; then
+              echo "launch_cvd does not know $GPU - trying next mode"
+              ( cd "$CF" && ./bin/stop_cvd ) >/dev/null 2>&1 || true
+              sleep 3
+              continue
+            fi
             sleep 5
             for i in $(seq 1 $((WAIT / 5))); do
               adb connect 127.0.0.1:6520 >/dev/null 2>&1 || true
@@ -230,9 +239,9 @@ jobs:
           adb -s "$SERIAL" shell settings put secure immersive_mode_confirmations confirmed || true
           adb -s "$SERIAL" shell settings put global policy_control 'immersive.full=*' || true
           # Landscape phone at a light software-rendered size.
-          RES="${RES_INPUT:-480x270}"
+          RES="${RES_INPUT:-640x360}"
           W="${RES%x*}"; H="${RES#*x}"
-          case "$W$H" in ''|*[!0-9]*) W=480; H=270 ;; esac
+          case "$W$H" in ''|*[!0-9]*) W=640; H=360 ;; esac
           echo "W=$W" >> "$GITHUB_ENV"; echo "H=$H" >> "$GITHUB_ENV"
           adb -s "$SERIAL" shell wm size "${W}x${H}" || true
           adb -s "$SERIAL" shell wm density 160 || true
@@ -344,7 +353,7 @@ jobs:
         run: |
           set -u
           SERIAL="${SERIAL:-127.0.0.1:6520}"
-          W="${W:-480}"; H="${H:-270}"
+          W="${W:-640}"; H="${H:-360}"
           # Unlock before launch: wake, dismiss keyguard, swipe up if needed.
           adb -s "$SERIAL" shell locksettings set-disabled true >/dev/null 2>&1 || true
           adb -s "$SERIAL" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
