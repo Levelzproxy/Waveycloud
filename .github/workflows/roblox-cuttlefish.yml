@@ -144,15 +144,15 @@ jobs:
           # user under the kvm and cvdnetwork groups, not as root.
           echo "runner groups: $(id -nG)"
           # Guest rendering is fastest: no per-frame calls to the host.
-          # guest_swiftshader was fast but drew the world black. Try
-          # guest_lavapipe first (ANGLE + Mesa lavapipe inside the guest): it
-          # keeps rendering in the guest and should keep textures correct.
-          # If it does not boot, fall back to host lavapipe, then host
-          # SwiftShader (both render textures correctly), then guest
-          # SwiftShader. Host modes get 2 guest CPUs so the host renderer has
-          # CPU left; guest modes get 4.
+          # guest_swiftshader was fast but drew the world black under the old
+          # FFlags. The bad flags (voxelizer pause, forced OpenGL, texture
+          # quality 0) are now removed, so retry guest_swiftshader first - it
+          # renders in the guest and should now keep textures correct. Try
+          # guest_lavapipe first (skips fast if unsupported), then
+          # guest_swiftshader, then the host modes. Host modes get 2 guest
+          # CPUs so the host renderer has CPU left; guest modes get 6.
           BOOTED=0
-          for SPEC in guest_lavapipe:30:4 gfxstream_guest_angle_host_lavapipe:180:2 gfxstream_guest_angle_host_swiftshader:300:2 guest_swiftshader:300:4; do
+          for SPEC in guest_lavapipe:30:6 guest_swiftshader:120:6 gfxstream_guest_angle_host_lavapipe:180:2 gfxstream_guest_angle_host_swiftshader:300:2; do
             GPU="$(echo "$SPEC" | cut -d: -f1)"
             WAIT="$(echo "$SPEC" | cut -d: -f2)"
             CPUS="$(echo "$SPEC" | cut -d: -f3)"
