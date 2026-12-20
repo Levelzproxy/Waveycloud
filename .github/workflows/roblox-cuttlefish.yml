@@ -143,16 +143,14 @@ jobs:
           # sandbox (the runner restricts user namespaces). Run as the runner
           # user under the kvm and cvdnetwork groups, not as root.
           echo "runner groups: $(id -nG)"
-          # Guest rendering is fastest: no per-frame calls to the host.
-          # guest_swiftshader was fast but drew the world black under the old
-          # FFlags. The bad flags (voxelizer pause, forced OpenGL, texture
-          # quality 0) are now removed, so retry guest_swiftshader first - it
-          # renders in the guest and should now keep textures correct. Try
-          # guest_lavapipe first (skips fast if unsupported), then
-          # guest_swiftshader, then the host modes. Host modes get 2 guest
-          # CPUs so the host renderer has CPU left; guest modes get 6.
+          # guest_swiftshader renders in the guest and is fast, but it draws
+          # the world black on this image, so do not use it. Use the host
+          # modes, which render textures correctly. Give the host renderer
+          # more CPU by using only 1 guest CPU (the runner has 2 cores /
+          # 4 threads), so host lavapipe has 3 threads. guest_lavapipe is
+          # tried first but skips fast because this image does not support it.
           BOOTED=0
-          for SPEC in guest_lavapipe:30:6 guest_swiftshader:120:6 gfxstream_guest_angle_host_lavapipe:180:2 gfxstream_guest_angle_host_swiftshader:300:2; do
+          for SPEC in guest_lavapipe:30:6 gfxstream_guest_angle_host_lavapipe:180:1 gfxstream_guest_angle_host_swiftshader:300:1; do
             GPU="$(echo "$SPEC" | cut -d: -f1)"
             WAIT="$(echo "$SPEC" | cut -d: -f2)"
             CPUS="$(echo "$SPEC" | cut -d: -f3)"
@@ -273,7 +271,7 @@ jobs:
           # voxelizer (it turns world lighting black), do NOT force OpenGL
           # (textures break), and do NOT force texture quality to 0 (textures
           # go black). Only lower quality level, MSAA, grass, shadows and FPS.
-          FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDisableDPIScale":"True","DFIntTaskSchedulerTargetFps":"24","FIntRenderShadowIntensity":"0","FFlagDebugDisableTelemetry2":"True"}'
+          FFLAGS='{"DFIntDebugFRMQualityLevelOverride":"1","FIntDebugForceMSAASamples":"1","FIntFRMMaxGrassDistance":"0","FIntFRMMinGrassDistance":"0","FIntGrassMovementReducedMotionFactor":"0","DFFlagDisableDPIScale":"True","DFIntTaskSchedulerTargetFps":"20","FIntRenderShadowIntensity":"0","FFlagDebugDisableTelemetry2":"True"}'
           printf '%s' "$FFLAGS" > /tmp/ClientAppSettings.json
           adb -s "$SERIAL" root >/dev/null 2>&1 || true
           sleep 3
@@ -381,8 +379,8 @@ jobs:
 
           # ws-scrcpy's default player settings are small (0.5 Mbps, 24fps,
           # 480x480 bound). Set the real values in the source before the build.
-          FPS=24
-          VIDEO_BITRATE=1500000
+          FPS=20
+          VIDEO_BITRATE=1000000
           export FPS VIDEO_BITRATE
           for f in MsePlayer WebCodecsPlayer; do
             perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 2, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
