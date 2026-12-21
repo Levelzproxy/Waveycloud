@@ -76,19 +76,38 @@ jobs:
                 sudo ln -s "/dev/binderfs/$n" "/dev/$n" || true
               fi
             done
+            sudo chmod 755 /dev/binderfs
+            sudo chmod 666 /dev/binderfs/* 2>/dev/null || true
           fi
           echo "--- binder devices ---"
           ls -l /dev/binder /dev/hwbinder /dev/vndbinder /dev/binderfs 2>&1 || true
 
           sudo apt-get update -qq
-          sudo apt-get install -y -qq curl ca-certificates wget gnupg weston adb nodejs npm git python3
+          sudo apt-get install -y -qq curl ca-certificates wget gnupg weston adb nodejs npm git python3 dnsmasq apparmor iptables iproute2 dbus-x11
           adb start-server 2>&1 | tail -2 || true
+          # Fix Waydroid on newer kernels: the seccomp profile references syscalls
+          # (e.g. _sysctl, stime) that no longer resolve, which makes LXC fail to
+          # load the filter and the container never starts. Drop those entries.
+          for f in /usr/lib/waydroid/data/configs/waydroid.seccomp /usr/share/waydroid/data/configs/waydroid.seccomp; do
+            [ -f "$f" ] || continue
+            sudo sed -i -E '/^[[:space:]]*(_sysctl|stime)[[:space:]]*$/d' "$f"
+          done
+          # AppArmor blocks dnsmasq from writing its pid file under /run/waydroid-lxc.
+          if [ -f /etc/apparmor.d/usr.sbin.dnsmasq ]; then
+            if ! grep -q 'waydroid-lxc' /etc/apparmor.d/usr.sbin.dnsmasq; then
+              printf '\n  @{run}/waydroid-lxc/ r,\n  @{run}/waydroid-lxc/* rw,\n' | sudo tee -a /etc/apparmor.d/usr.sbin.dnsmasq >/dev/null
+            fi
+            sudo apparmor_parser -r /etc/apparmor.d/usr.sbin.dnsmasq 2>&1 | tail -3 || true
+          fi
+          # Make sure dbus is up (Waydroid/container tooling needs it).
+          sudo service dbus start 2>&1 | tail -2 || sudo dbus-daemon --system 2>&1 | tail -2 || true
           # Waydroid repo (Ubuntu 24.04 is not in the "official tier"; use noble).
           curl -fsSL https://repo.waydro.id | sudo bash -s noble 2>&1 | tail -5
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y waydroid
           which waydroid weston adb node
           waydroid --version 2>&1 | head -3 || true
+          echo "seccomp profile:"; grep -n '_sysctl\|stime' /usr/lib/waydroid/data/configs/waydroid.seccomp || echo '(removed)'
 
       - name: Init Waydroid and spoof a phone model
         run: |
@@ -139,16 +158,43 @@ jobs:
           export WAYLAND_DISPLAY=wayland-1
           echo "WAYLAND_DISPLAY=$WAYLAND_DISPLAY" >> "$GITHUB_ENV"
 
-          sudo systemctl start waydroid-container 2>&1 | tail -5 || sudo waydroid container start 2>&1 | tail -5
-          sleep 20
+          # Binder devices must be accessible to the (non-root) session user.
+          sudo chmod 755 /dev/binderfs 2>/dev/null || true
+          sudo chmod 666 /dev/binder /dev/hwbinder /dev/vndbinder 2>/dev/null || true
+          for n in /dev/binderfs/*; do sudo chmod 666 "$n" 2>/dev/null || true; done
+
+          echo "=== starting waydroid container ==="
+          sudo waydroid container start 2>&1 | tail -30 || true
+          sleep 5
+          echo "=== status after container start ==="
+          sudo waydroid status 2>&1 | head -20 || true
+          if ! sudo waydroid status 2>/dev/null | grep -qi RUNNING; then
+            echo "=== retrying container start ==="
+            sudo waydroid container stop 2>&1 | tail -5 || true
+            sleep 3
+            sudo waydroid container start 2>&1 | tail -30 || true
+            sleep 8
+            sudo waydroid status 2>&1 | head -20 || true
+          fi
+
+          echo "=== starting waydroid session ==="
           waydroid session start >/tmp/wdsession.log 2>&1 &
           # Wait for Android to be ready.
-          for i in $(seq 1 60); do
+          for i in $(seq 1 40); do
             if waydroid status 2>/dev/null | grep -qi "RUNNING"; then echo "Waydroid session running"; break; fi
             sleep 5
             echo "waiting for Waydroid session... $i"
           done
-          waydroid status 2>&1 | head -20
+          echo "=== waydroid status ==="
+          sudo waydroid status 2>&1 | head -20 || true
+          if ! sudo waydroid status 2>/dev/null | grep -qi RUNNING; then
+            echo "=== container did NOT start; dumping diagnostics ==="
+            echo "--- wdsession.log ---"; tail -40 /tmp/wdsession.log 2>/dev/null || true
+            echo "--- waydroid.log ---"; sudo tail -60 /var/lib/waydroid/waydroid.log 2>/dev/null || true
+            echo "--- lxc log ---"; sudo tail -60 /var/log/lxc/waydroid.log 2>/dev/null || true
+            echo "--- journal (waydroid) ---"; sudo journalctl -u waydroid-container --no-pager -n 40 2>/dev/null || true
+            exit 1
+          fi
           echo "--- enabling adb over tcp ---"
           sudo waydroid shell "setprop service.adb.tcp.port 5555" 2>&1 | tail -3 || true
           sudo waydroid shell "stop adbd; start adbd" 2>&1 | tail -5 || true
