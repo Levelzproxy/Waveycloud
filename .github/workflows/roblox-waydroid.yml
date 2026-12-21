@@ -147,7 +147,6 @@ jobs:
             'ro.debuggable': '1',
             'ro.adb.tcp.port': '5555',
             'persist.adb.tcp.port': '5555',
-            'ro.hardware.gralloc': 'goldfish',
           })
           with open(p, 'w') as f:
             c.write(f)
@@ -381,7 +380,7 @@ jobs:
           echo "=== logcat (roblox/crash) ==="
           adb -s "$SERIAL" logcat -d 2>/dev/null | grep -iE "roblox|FATAL|crash|AndroidRuntime" | tail -20 || true
           echo "=== logcat (scrcpy/codec) ==="
-          adb -s "$SERIAL" logcat -d 2>/dev/null | grep -iE "scrcpy|MediaCodec|Surface|dequeue" | tail -30 || true
+          adb -s "$SERIAL" logcat -d 2>/dev/null | grep -iE "scrcpy|MediaCodec|Surface|dequeue|gralloc|allocate|842094169|C2Allocator|YV12" | tail -40 || true
           echo "=== screenrecord test ==="
           adb -s "$SERIAL" shell 'rm -f /sdcard/test.mp4; screenrecord --time-limit 3 --size 640x360 /sdcard/test.mp4' 2>&1 || true
           sleep 4
@@ -445,6 +444,7 @@ jobs:
             && echo "LATENCY: decode queue trimmed" \
             || echo "LATENCY PATCH MISSED"
 
+          sed -i "s/LOG_LEVEL = 'ERROR'/LOG_LEVEL = 'DEBUG'/" /tmp/ws-scrcpy/src/common/Constants.ts
           ( cd /tmp/ws-scrcpy && npm install --no-audit --no-fund && npm run dist ) > /tmp/ws-build.log 2>&1 || true
           if [ -f /tmp/ws-scrcpy/dist/public/index.html ]; then
             echo "web client built"
@@ -508,7 +508,7 @@ jobs:
           echo "=== Android version ==="
           adb -s "$SERIAL" shell getprop ro.build.version.release 2>/dev/null || true
           echo "=== available gralloc HALs ==="
-          adb -s "$SERIAL" shell 'ls /vendor/lib*/hw/gralloc*.so /system/lib*/hw/gralloc*.so 2>/dev/null' || true
+          adb -s "$SERIAL" shell 'find / -name "gralloc*.so" 2>/dev/null' || true
           echo "=== graphics props ==="
           for p in ro.hardware.gralloc ro.hardware.egl ro.hardware.vulkan ro.hardware.hwcomposer persist.waydroid.renderer persist.waydroid.vulkan; do
             echo "$p = $(adb -s "$SERIAL" shell getprop $p 2>/dev/null)"
