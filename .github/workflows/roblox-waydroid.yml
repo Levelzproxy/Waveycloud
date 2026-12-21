@@ -170,12 +170,10 @@ jobs:
           sudo waydroid shell "setprop service.adb.tcp.port 5555" 2>&1 | tail -3 || true
           sudo waydroid shell "stop adbd; start adbd" 2>&1 | tail -5 || true
           sleep 8
+          adb start-server 2>&1 | tail -2 || true
           echo "=== waydroid adb connect ==="
           waydroid adb connect 2>&1 | tail -10 || true
           sleep 3
-          adb kill-server 2>/dev/null || true
-          adb start-server 2>&1 | tail -3 || true
-          sleep 2
           echo "=== adb devices (after waydroid adb connect) ==="
           adb devices -l || true
           SERIAL=$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1; exit}')
@@ -189,8 +187,6 @@ jobs:
           echo "=== container ip (via waydroid shell) ==="
           sudo waydroid shell ip -4 addr show 2>&1 | head -40 || true
 
-          adb kill-server 2>/dev/null || true
-          adb start-server 2>&1 | tail -3 || true
 
           if [ -z "$SERIAL" ]; then
             # Collect candidate IPs: from waydroid status, from container, plus common defaults.
