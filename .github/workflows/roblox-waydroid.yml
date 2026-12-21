@@ -220,14 +220,14 @@ jobs:
             exit 1
           fi
           echo "--- enabling adb over tcp ---"
-          sudo waydroid shell /system/bin/sh -c 'setprop service.adb.tcp.port 5555' 2>&1 | tail -3 || true
-          sudo waydroid shell /system/bin/sh -c 'stop adbd; start adbd' 2>&1 | tail -5 || true
+          sudo lxc-attach -n waydroid -- /system/bin/sh -c 'setprop service.adb.tcp.port 5555' 2>&1 | tail -3 || true
+          sudo lxc-attach -n waydroid -- /system/bin/sh -c 'stop adbd; start adbd' 2>&1 | tail -5 || true
           # Pre-authorize host adb key (avoids unauthorized state in headless run).
           if [ -f "$HOME/.android/adbkey.pub" ]; then
-            sudo waydroid shell /system/bin/sh -c 'mkdir -p /data/misc/adb' 2>&1 | tail -2 || true
+            sudo lxc-attach -n waydroid -- /system/bin/sh -c 'mkdir -p /data/misc/adb' 2>&1 | tail -2 || true
             KEY=$(cat "$HOME/.android/adbkey.pub")
-            sudo waydroid shell /system/bin/sh -c "printf '%s\n' '$KEY' > /data/misc/adb/adb_keys" 2>&1 | tail -2 || true
-            sudo waydroid shell /system/bin/sh -c 'chmod 640 /data/misc/adb/adb_keys' 2>&1 | tail -2 || true
+            sudo lxc-attach -n waydroid -- /system/bin/sh -c "printf '%s\n' '$KEY' > /data/misc/adb/adb_keys" 2>&1 | tail -2 || true
+            sudo lxc-attach -n waydroid -- /system/bin/sh -c 'chmod 640 /data/misc/adb/adb_keys' 2>&1 | tail -2 || true
           fi
           sleep 8
           waydroid adb connect 2>&1 | tail -10 || true
@@ -238,8 +238,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "=== enabling adb over tcp (Waydroid 1.6+ needs this) ==="
-          sudo waydroid shell /system/bin/sh -c 'setprop service.adb.tcp.port 5555' 2>&1 | tail -3 || true
-          sudo waydroid shell /system/bin/sh -c 'stop adbd; start adbd' 2>&1 | tail -5 || true
+          sudo lxc-attach -n waydroid -- /system/bin/sh -c 'setprop service.adb.tcp.port 5555' 2>&1 | tail -3 || true
+          sudo lxc-attach -n waydroid -- /system/bin/sh -c 'stop adbd; start adbd' 2>&1 | tail -5 || true
           sleep 8
           adb start-server 2>&1 | tail -2 || true
           echo "=== waydroid adb connect ==="
@@ -353,9 +353,9 @@ jobs:
           adb -s "$SERIAL" root >/dev/null 2>&1 || true
           sleep 3
           adb -s "$SERIAL" wait-for-device || true
-          sudo waydroid shell /system/bin/sh -c 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
+          sudo lxc-attach -n waydroid -- /system/bin/sh -c 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
           B64=$(base64 -w0 /tmp/ClientAppSettings.json)
-          sudo waydroid shell /system/bin/sh -c "echo '$B64' | base64 -d > /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json" 2>/dev/null || true
+          sudo lxc-attach -n waydroid -- /system/bin/sh -c "echo '$B64' | base64 -d > /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json" 2>/dev/null || true
           adb -s "$SERIAL" shell 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
           adb -s "$SERIAL" push /tmp/ClientAppSettings.json /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json 2>/dev/null || true
 
@@ -370,10 +370,13 @@ jobs:
           adb -s "$SERIAL" shell input keyevent 82 >/dev/null 2>&1 || true
           adb -s "$SERIAL" shell input swipe $((W/2)) $((H*3/4)) $((W/2)) $((H/8)) 100 >/dev/null 2>&1 || true
           echo "--- launching Roblox via am start ---"
-          adb -s "$SERIAL" shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.roblox.client 2>&1 || true
-          sleep 3
-          adb -s "$SERIAL" shell am start -n com.roblox.client/com.roblox.client.startup.ActivitySplash 2>&1 || true
-          sleep 12
+          for act in com.roblox.client.startup.LauncherAliasMain com.roblox.client.startup.ActivitySplash com.roblox.client.ActivityNativeMain com.roblox.client.ActivityProtocolLaunch; do
+            echo "trying $act"
+            adb -s "$SERIAL" shell am start -n "com.roblox.client/$act" 2>&1 || true
+            sleep 6
+            if adb -s "$SERIAL" shell pidof com.roblox.client 2>/dev/null | grep -q .; then echo "Roblox running via $act"; break; fi
+          done
+          sleep 6
           adb -s "$SERIAL" shell pidof com.roblox.client && echo "Roblox running" || echo "Roblox not running"
           echo "--- launch activities ---"
           adb -s "$SERIAL" shell pm dump com.roblox.client 2>/dev/null | grep -i 'ActivitySplash\|ActivityNativeMain' | head -5 || true
@@ -494,6 +497,10 @@ jobs:
           tail -n 20 /tmp/keyd.log 2>/dev/null || true
           echo "=== Android version ==="
           adb -s "$SERIAL" shell getprop ro.build.version.release 2>/dev/null || true
+          echo "=== graphics props ==="
+          for p in ro.hardware.gralloc ro.hardware.egl ro.hardware.vulkan ro.hardware.hwcomposer persist.waydroid.renderer persist.waydroid.vulkan; do
+            echo "$p = $(adb -s "$SERIAL" shell getprop $p 2>/dev/null)"
+          done
           echo "=== Roblox activities ==="
           adb -s "$SERIAL" shell pm dump com.roblox.client 2>/dev/null | grep -i "Activity" | head -30 || true
           echo "=== resolve launcher ==="
