@@ -430,11 +430,18 @@ jobs:
 
           FPS=15
           VIDEO_BITRATE=800000
-          export FPS VIDEO_BITRATE
+          HA=$(( H / 16 * 16 ))
+          export FPS VIDEO_BITRATE W HA
+          # Waydroid's software H.264 encoder only takes sizes that are a multiple
+          # of 16 (640x360 fails with MediaCodec 0x80001001). Crop 8 rows so the
+          # encoder gets 640x352; the device stays 640x360.
+          grep -q "import Rect from '../Rect';" /tmp/ws-scrcpy/src/app/player/MsePlayer.ts || sed -i "1i import Rect from '../Rect';" /tmp/ws-scrcpy/src/app/player/MsePlayer.ts
           for f in MsePlayer WebCodecsPlayer; do
-            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 2, bounds: new Size(2048, 2048), sendFrameMeta: false });/s' \
+            perl -0pi -e 's/preferredVideoSettings: VideoSettings = new VideoSettings\(\{[^}]*\}\);/preferredVideoSettings: VideoSettings = new VideoSettings({ lockedVideoOrientation: -1, bitrate: $ENV{VIDEO_BITRATE}, maxFps: $ENV{FPS}, iFrameInterval: 2, bounds: new Size(2048, 2048), crop: new Rect(0, 0, $ENV{W}, $ENV{HA}), sendFrameMeta: false });/s' \
               "/tmp/ws-scrcpy/src/app/player/$f.ts"
           done
+          echo "ENCODER SIZE: ${W}x${HA} (crop from ${W}x${H})"
+          grep -o "crop: new Rect([^)]*)" /tmp/ws-scrcpy/src/app/player/WebCodecsPlayer.ts || echo "CROP PATCH MISSED"
           if grep -q "bitrate: $VIDEO_BITRATE" /tmp/ws-scrcpy/src/app/player/WebCodecsPlayer.ts \
             && grep -q "maxFps: $FPS" /tmp/ws-scrcpy/src/app/player/WebCodecsPlayer.ts; then
             echo "STREAM TUNED: ${FPS}fps / $(( VIDEO_BITRATE / 1000000 ))Mbps"
@@ -536,8 +543,8 @@ jobs:
             b.writeInt16BE(2048, o); o += 2;
             b.writeInt16BE(0, o); o += 2;
             b.writeInt16BE(0, o); o += 2;
-            b.writeInt16BE(0, o); o += 2;
-            b.writeInt16BE(0, o); o += 2;
+            b.writeInt16BE(640, o); o += 2;
+            b.writeInt16BE(352, o); o += 2;
             b.writeInt8(0, o); o += 1;
             b.writeInt8(-1, o); o += 1;
             b.writeInt32BE(0, o); o += 4;
@@ -567,4 +574,14 @@ jobs:
           adb -s "$SERIAL" logcat -d 2>/dev/null | grep -iE "scrcpy|MediaCodec|ACodec|CCodec|C2|OMX|encoder|configure|video/avc|app_process|Failed to allocate|842094169|GraphicBuffer|permission" | tail -80 || true
           echo "--- ws-scrcpy log after probe ---"
           tail -n 60 /tmp/ws.log 2>/dev/null || true
+          echo "--- screenrecord 640x352 (16-aligned) ---"
+          adb -s "$SERIAL" shell 'rm -f /sdcard/t352.mp4; screenrecord --time-limit 2 --size 640x352 /sdcard/t352.mp4' 2>&1 | tail -3 || true
+          adb -s "$SERIAL" shell 'ls -l /sdcard/t352.mp4' 2>&1 || true
+          echo "--- screenrecord 640x360 (not 16-aligned) ---"
+          adb -s "$SERIAL" shell 'rm -f /sdcard/t360.mp4; screenrecord --time-limit 2 --size 640x360 /sdcard/t360.mp4' 2>&1 | tail -3 || true
+          adb -s "$SERIAL" shell 'ls -l /sdcard/t360.mp4' 2>&1 || true
+          echo "--- broad codec logcat ---"
+          adb -s "$SERIAL" logcat -d 2>/dev/null | grep -iE "SoftAVC|avcenc|OMX|MediaCodec|GraphicBuffer|Failed to allocate|frame size|840[0-9]{6}|842094169|stagefright|libminijail|blocked syscall|SIGSYS|Fatal signal|scrcpy" | tail -120 || true
+          echo "--- seccomp policy files ---"
+          sudo lxc-attach -n waydroid -- /system/bin/sh -c 'ls /system/etc/seccomp_policy/ 2>&1; echo ---; cat /system/etc/seccomp_policy/mediacodec.policy 2>&1 | head -40' 2>&1 | tail -60 || true
           while true; do sleep 30; echo "alive $(date +%H:%M:%S)"; tail -n 8 /tmp/ws.log 2>/dev/null || true; done
