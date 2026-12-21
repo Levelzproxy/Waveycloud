@@ -370,12 +370,22 @@ jobs:
           adb -s "$SERIAL" shell input keyevent 82 >/dev/null 2>&1 || true
           adb -s "$SERIAL" shell input swipe $((W/2)) $((H*3/4)) $((W/2)) $((H/8)) 100 >/dev/null 2>&1 || true
           echo "--- launching Roblox via am start ---"
-          for act in com.roblox.client.startup.ActivitySplash com.roblox.client.ActivityNativeMain com.roblox.client.ActivityProtocolLaunch; do
-            echo "trying $act"
-            adb -s "$SERIAL" shell am start -n "com.roblox.client/$act" 2>&1 || true
+          echo "=== installed activities ==="
+          adb -s "$SERIAL" shell dumpsys package com.roblox.client 2>/dev/null | grep -iE "ActivitySplash|ActivityNativeMain|ActivityProtocolLaunch|LauncherAlias" | head -20 || true
+          for attempt in 1 2 3; do
+            echo "trying ActivitySplash (attempt $attempt)"
+            adb -s "$SERIAL" shell am start -n "com.roblox.client/com.roblox.client.startup.ActivitySplash" 2>&1 || true
             sleep 6
-            if adb -s "$SERIAL" shell pidof com.roblox.client 2>/dev/null | grep -q .; then echo "Roblox running via $act"; break; fi
+            if adb -s "$SERIAL" shell pidof com.roblox.client 2>/dev/null | grep -q .; then echo "Roblox running via ActivitySplash"; break; fi
           done
+          if ! adb -s "$SERIAL" shell pidof com.roblox.client 2>/dev/null | grep -q .; then
+            for act in com.roblox.client.ActivityNativeMain com.roblox.client.ActivityProtocolLaunch; do
+              echo "trying $act"
+              adb -s "$SERIAL" shell am start -n "com.roblox.client/$act" 2>&1 || true
+              sleep 6
+              if adb -s "$SERIAL" shell pidof com.roblox.client 2>/dev/null | grep -q .; then echo "Roblox running via $act"; break; fi
+            done
+          fi
           sleep 6
           echo "=== logcat (roblox/crash) ==="
           adb -s "$SERIAL" logcat -d 2>/dev/null | grep -iE "roblox|FATAL|crash|AndroidRuntime" | tail -20 || true
