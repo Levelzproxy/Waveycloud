@@ -390,11 +390,6 @@ jobs:
           adb -s "$SERIAL" logcat -d 2>/dev/null | grep -iE "roblox|FATAL|crash|AndroidRuntime" | tail -20 || true
           echo "=== logcat (scrcpy/codec) ==="
           adb -s "$SERIAL" logcat -d 2>/dev/null | grep -iE "scrcpy|MediaCodec|Surface|dequeue|gralloc|allocate|842094169|C2Allocator|YV12" | tail -40 || true
-          echo "=== screenrecord test ==="
-          adb -s "$SERIAL" shell 'rm -f /sdcard/test.mp4; screenrecord --time-limit 3 --size 640x360 /sdcard/test.mp4' 2>&1 || true
-          sleep 4
-          adb -s "$SERIAL" pull /sdcard/test.mp4 /tmp/test.mp4 2>&1 || true
-          ls -la /tmp/test.mp4 2>/dev/null || true
           adb -s "$SERIAL" shell pidof com.roblox.client && echo "Roblox running" || echo "Roblox not running"
           echo "--- launch activities ---"
           adb -s "$SERIAL" shell pm dump com.roblox.client 2>/dev/null | grep -i 'ActivitySplash\|ActivityNativeMain' | head -5 || true
@@ -516,8 +511,6 @@ jobs:
           tail -n 20 /tmp/keyd.log 2>/dev/null || true
           echo "=== Android version ==="
           adb -s "$SERIAL" shell getprop ro.build.version.release 2>/dev/null || true
-          echo "=== available gralloc HALs ==="
-          adb -s "$SERIAL" shell 'find / -name "gralloc*.so" 2>/dev/null' || true
           echo "=== graphics props ==="
           for p in ro.hardware.gralloc ro.hardware.egl ro.hardware.vulkan ro.hardware.hwcomposer persist.waydroid.renderer persist.waydroid.vulkan; do
             echo "$p = $(adb -s "$SERIAL" shell getprop $p 2>/dev/null)"
