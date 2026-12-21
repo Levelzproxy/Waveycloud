@@ -327,6 +327,11 @@ jobs:
           adb -s "$SERIAL" shell settings put system accelerometer_rotation 0 || true
           adb -s "$SERIAL" shell settings put system user_rotation 0 || true
 
+          echo "=== seccomp policy for OMX software encoder ==="
+          adb -s "$SERIAL" shell 'ls -l /system/etc/seccomp_policy/ 2>&1' || true
+          adb -s "$SERIAL" shell 'cat /system/etc/seccomp_policy/mediacodec.policy 2>&1' | head -60 || true
+          sudo lxc-attach -n waydroid -- /system/bin/sh -c 'mount -o remount,rw /system 2>/dev/null || true; for f in /system/etc/seccomp_policy/mediacodec.policy /system/etc/seccomp_policy/mediaswcodec.policy /system/etc/seccomp_policy/mediaextractor.policy; do [ -f "$f" ] || continue; for sy in sysinfo sched_setaffinity sched_getaffinity getrandom; do grep -q "^$sy:" "$f" || echo "$sy: 1" >> "$f"; done; done; echo ---patched---; tail -n 14 /system/etc/seccomp_policy/mediacodec.policy' 2>&1 | tail -30 || true
+
           mkdir -p /tmp/rbx
           TAG=""
           for i in 1 2 3; do
@@ -580,8 +585,10 @@ jobs:
           echo "--- screenrecord 640x360 (not 16-aligned) ---"
           adb -s "$SERIAL" shell 'rm -f /sdcard/t360.mp4; screenrecord --time-limit 2 --size 640x360 /sdcard/t360.mp4' 2>&1 | tail -3 || true
           adb -s "$SERIAL" shell 'ls -l /sdcard/t360.mp4' 2>&1 || true
-          echo "--- broad codec logcat ---"
-          adb -s "$SERIAL" logcat -d 2>/dev/null | grep -iE "SoftAVC|avcenc|OMX|MediaCodec|GraphicBuffer|Failed to allocate|frame size|840[0-9]{6}|842094169|stagefright|libminijail|blocked syscall|SIGSYS|Fatal signal|scrcpy" | tail -120 || true
-          echo "--- seccomp policy files ---"
-          sudo lxc-attach -n waydroid -- /system/bin/sh -c 'ls /system/etc/seccomp_policy/ 2>&1; echo ---; cat /system/etc/seccomp_policy/mediacodec.policy 2>&1 | head -40' 2>&1 | tail -60 || true
+          echo "--- codec logcat (tag filtered) ---"
+          adb -s "$SERIAL" logcat -d -v time > /tmp/lc.txt 2>/dev/null || true
+          wc -l /tmp/lc.txt || true
+          grep -nE "omx@1\.0-service|SoftAVC|SoftOMX|OMXNode|GraphicBuffer|blocked syscall|libminijail: |Fatal signal|tombstone|DEBUG|MediaCodec|OMXClient|OMXStore|scrcpy" /tmp/lc.txt | grep -v "compile_file\|previous definition\|MediaCodecsXmlParser\|HidlServiceManagement" | tail -n 150 || true
+          echo "--- tombstones ---"
+          sudo lxc-attach -n waydroid -- /system/bin/sh -c 'ls -l /data/tombstones/ 2>&1; head -40 /data/tombstones/tombstone_* 2>&1' 2>&1 | tail -60 || true
           while true; do sleep 30; echo "alive $(date +%H:%M:%S)"; tail -n 8 /tmp/ws.log 2>/dev/null || true; done
