@@ -152,31 +152,54 @@ jobs:
       - name: Find device serial
         run: |
           set -euo pipefail
-          # Waydroid container IP is usually 192.168.240.112; discover it.
-          IP=""
-          for i in $(seq 1 30); do
-            IP=$(waydroid status 2>/dev/null | grep -oE '192\.168\.[0-9]+\.[0-9]+' | head -n1 || true)
-            [ -n "$IP" ] && break
-            sleep 2
-          done
-          if [ -z "$IP" ]; then
-            # fall back to the default container IP
-            IP="192.168.240.112"
-          fi
-          echo "Waydroid IP: $IP"
-          SERIAL="${IP}:5555"
-          # wait for adb
-          for i in $(seq 1 30); do
-            adb connect "$SERIAL" >/dev/null 2>&1 || true
-            if adb -s "$SERIAL" get-state 2>/dev/null | grep -q device; then
-              echo "adb connected: $SERIAL"; break
+          echo "=== waydroid status (full) ==="
+          sudo waydroid status 2>&1 | head -40 || true
+          echo "=== host ip addr ==="
+          ip -4 addr show | grep -E 'inet ' || true
+          echo "=== container ip (via waydroid shell) ==="
+          sudo waydroid shell ip -4 addr show 2>&1 | head -40 || true
+
+          adb kill-server 2>/dev/null || true
+          adb start-server 2>&1 | tail -3 || true
+
+          # Collect candidate IPs: from waydroid status, from container, plus common defaults.
+          CANDS=""
+          for ip in $(sudo waydroid status 2>/dev/null | grep -oE '192\.168\.[0-9]+\.[0-9]+' || true); do CANDS="$CANDS $ip"; done
+          for ip in $(sudo waydroid shell ip -4 addr show 2>/dev/null | grep -oE '192\.168\.[0-9]+\.[0-9]+' || true); do CANDS="$CANDS $ip"; done
+          for ip in 192.168.240.112 192.168.240.2 192.168.240.101 192.168.240.1; do CANDS="$CANDS $ip"; done
+          # de-dupe
+          CANDS=$(echo "$CANDS" | tr ' ' '\n' | sort -u | tr '\n' ' ')
+          echo "Candidate IPs: $CANDS"
+
+          SERIAL=""
+          for ip in $CANDS; do
+            echo "--- trying $ip ---"
+            timeout 8 adb connect "${ip}:5555" 2>&1 | tail -3 || true
+            if timeout 10 adb -s "${ip}:5555" get-state 2>/dev/null | grep -q device; then
+              SERIAL="${ip}:5555"
+              echo "adb connected: $SERIAL"
+              break
             fi
-            sleep 3
           done
-          adb devices
-          adb -s "$SERIAL" wait-for-device
-          adb -s "$SERIAL" shell getprop ro.product.model
+
+          if [ -z "$SERIAL" ]; then
+            echo "ERROR: no adb device connected"
+            echo "--- adb devices ---"
+            adb devices -l || true
+            echo "--- wdsession log ---"
+            tail -40 /tmp/wdsession.log 2>/dev/null || true
+            echo "--- weston log ---"
+            tail -20 /tmp/weston.log 2>/dev/null || true
+            echo "--- waydroid log ---"
+            sudo tail -40 /var/log/waydroid/waydroid.log 2>/dev/null || true
+            exit 1
+          fi
+
+          adb devices -l
+          timeout 60 adb -s "$SERIAL" wait-for-device || { echo "wait-for-device timed out"; exit 1; }
+          adb -s "$SERIAL" shell getprop ro.product.model || true
           echo "SERIAL=$SERIAL" >> "$GITHUB_ENV"
+          IP="${SERIAL%:*}"
           echo "IP=$IP" >> "$GITHUB_ENV"
 
       - name: Tune Android and install Roblox
