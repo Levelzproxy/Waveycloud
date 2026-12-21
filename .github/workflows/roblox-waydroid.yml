@@ -82,6 +82,7 @@ jobs:
 
           sudo apt-get update -qq
           sudo apt-get install -y -qq curl ca-certificates wget gnupg weston adb nodejs npm git python3
+          adb start-server 2>&1 | tail -2 || true
           # Waydroid repo (Ubuntu 24.04 is not in the "official tier"; use noble).
           curl -fsSL https://repo.waydro.id | sudo bash -s noble 2>&1 | tail -5
           sudo apt-get update -qq
@@ -111,7 +112,9 @@ jobs:
             'ro.product.device': 'o1s',
             'ro.product.name': 'o1sxxx',
             'ro.adb.secure': '0',
+            'ro.debuggable': '1',
             'ro.adb.tcp.port': '5555',
+            'persist.adb.tcp.port': '5555',
           })
           with open(p, 'w') as f:
             c.write(f)
@@ -146,12 +149,39 @@ jobs:
             echo "waiting for Waydroid session... $i"
           done
           waydroid status 2>&1 | head -20
+          echo "--- enabling adb over tcp ---"
+          sudo waydroid shell "setprop service.adb.tcp.port 5555" 2>&1 | tail -3 || true
+          sudo waydroid shell "stop adbd; start adbd" 2>&1 | tail -5 || true
+          # Pre-authorize host adb key (avoids unauthorized state in headless run).
+          if [ -f "$HOME/.android/adbkey.pub" ]; then
+            sudo waydroid shell "mkdir -p /data/misc/adb" 2>&1 | tail -2 || true
+            sudo waydroid shell "cat > /data/misc/adb/adb_keys" < "$HOME/.android/adbkey.pub" 2>&1 | tail -2 || true
+            sudo waydroid shell "chmod 640 /data/misc/adb/adb_keys" 2>&1 | tail -2 || true
+          fi
+          sleep 8
+          waydroid adb connect 2>&1 | tail -10 || true
           echo "--- weston ---"; tail -5 /tmp/weston.log
           echo "--- session ---"; tail -10 /tmp/wdsession.log
 
       - name: Find device serial
         run: |
           set -euo pipefail
+          echo "=== enabling adb over tcp (Waydroid 1.6+ needs this) ==="
+          sudo waydroid shell "setprop service.adb.tcp.port 5555" 2>&1 | tail -3 || true
+          sudo waydroid shell "stop adbd; start adbd" 2>&1 | tail -5 || true
+          sleep 8
+          echo "=== waydroid adb connect ==="
+          waydroid adb connect 2>&1 | tail -10 || true
+          sleep 3
+          adb kill-server 2>/dev/null || true
+          adb start-server 2>&1 | tail -3 || true
+          sleep 2
+          echo "=== adb devices (after waydroid adb connect) ==="
+          adb devices -l || true
+          SERIAL=$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1; exit}')
+          if [ -n "$SERIAL" ]; then
+            echo "adb already connected: $SERIAL"
+          fi
           echo "=== waydroid status (full) ==="
           sudo waydroid status 2>&1 | head -40 || true
           echo "=== host ip addr ==="
@@ -162,25 +192,26 @@ jobs:
           adb kill-server 2>/dev/null || true
           adb start-server 2>&1 | tail -3 || true
 
-          # Collect candidate IPs: from waydroid status, from container, plus common defaults.
-          CANDS=""
-          for ip in $(sudo waydroid status 2>/dev/null | grep -oE '192\.168\.[0-9]+\.[0-9]+' || true); do CANDS="$CANDS $ip"; done
-          for ip in $(sudo waydroid shell ip -4 addr show 2>/dev/null | grep -oE '192\.168\.[0-9]+\.[0-9]+' || true); do CANDS="$CANDS $ip"; done
-          for ip in 192.168.240.112 192.168.240.2 192.168.240.101 192.168.240.1; do CANDS="$CANDS $ip"; done
-          # de-dupe
-          CANDS=$(echo "$CANDS" | tr ' ' '\n' | sort -u | tr '\n' ' ')
-          echo "Candidate IPs: $CANDS"
+          if [ -z "$SERIAL" ]; then
+            # Collect candidate IPs: from waydroid status, from container, plus common defaults.
+            CANDS=""
+            for ip in $(sudo waydroid status 2>/dev/null | grep -oE '192\.168\.[0-9]+\.[0-9]+' || true); do CANDS="$CANDS $ip"; done
+            for ip in $(sudo waydroid shell ip -4 addr show 2>/dev/null | grep -oE '192\.168\.[0-9]+\.[0-9]+' || true); do CANDS="$CANDS $ip"; done
+            for ip in 192.168.240.112 192.168.240.2 192.168.240.101 192.168.240.1; do CANDS="$CANDS $ip"; done
+            # de-dupe
+            CANDS=$(echo "$CANDS" | tr ' ' '\n' | sort -u | tr '\n' ' ')
+            echo "Candidate IPs: $CANDS"
 
-          SERIAL=""
-          for ip in $CANDS; do
-            echo "--- trying $ip ---"
-            timeout 8 adb connect "${ip}:5555" 2>&1 | tail -3 || true
-            if timeout 10 adb -s "${ip}:5555" get-state 2>/dev/null | grep -q device; then
-              SERIAL="${ip}:5555"
-              echo "adb connected: $SERIAL"
-              break
-            fi
-          done
+            for ip in $CANDS; do
+              echo "--- trying $ip ---"
+              timeout 8 adb connect "${ip}:5555" 2>&1 | tail -3 || true
+              if timeout 10 adb -s "${ip}:5555" get-state 2>/dev/null | grep -q device; then
+                SERIAL="${ip}:5555"
+                echo "adb connected: $SERIAL"
+                break
+              fi
+            done
+          fi
 
           if [ -z "$SERIAL" ]; then
             echo "ERROR: no adb device connected"
