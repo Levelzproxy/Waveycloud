@@ -49,7 +49,22 @@ ca, craw = insns[ci][0], len(insns[ci][1])
 cend = ca + craw
 print('PATCH: assert call at', hex(ca), insns[ci][3])
 patch = None
-# Case 1: a conditional jump right before the assert block that jumps over it to the good path.
+addr_idx = {a: i for i, (a, raw, mn, op) in enumerate(insns)}
+
+
+def is_stackfail_target(tgt):
+    idx = addr_idx.get(tgt)
+    if idx is None:
+        return False
+    for k in range(idx, min(len(insns), idx + 4)):
+        if insns[k][2] == 'call' and '__stack_chk_fail' in insns[k][3]:
+            return True
+    return False
+
+
+# Case A: a conditional jump right before the assert block that jumps INTO the
+# assert block (mismatch -> abort). NOP it so execution falls through to the
+# good path (which computes nBufferSize and returns normally).
 for i in range(ci - 1, max(-1, ci - 80), -1):
     a, raw, mn, op = insns[i]
     if mn == 'jmp' or not mn.startswith('j'):
@@ -58,11 +73,11 @@ for i in range(ci - 1, max(-1, ci - 80), -1):
     if not m2:
         continue
     tgt = int(m2.group(1), 16)
-    if cend <= tgt <= cend + 64:
-        patch = ('jmp', i, tgt)
+    if a < tgt <= ca and ca - tgt <= 64 and not is_stackfail_target(tgt):
+        patch = ('nop', i, tgt)
         break
 if patch is None:
-    # Case 2: the last conditional jump falls through into the assert block (jumps to it).
+    # Case B: a conditional jump that jumps over the assert block to the good path.
     for i in range(ci - 1, max(-1, ci - 80), -1):
         a, raw, mn, op = insns[i]
         if mn == 'jmp' or not mn.startswith('j'):
@@ -71,8 +86,8 @@ if patch is None:
         if not m2:
             continue
         tgt = int(m2.group(1), 16)
-        if a < tgt <= ca and ca - tgt <= 64:
-            patch = ('nop', i, tgt)
+        if cend <= tgt <= cend + 64 and not is_stackfail_target(tgt):
+            patch = ('jmp', i, tgt)
             break
 if patch is None:
     print('PATCH: no safe jcc found - NOT patching')

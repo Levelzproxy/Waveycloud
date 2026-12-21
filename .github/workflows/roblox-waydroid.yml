@@ -174,9 +174,6 @@ jobs:
               sudo rm -f /tmp/softomx.so /tmp/softomx_patched.so /tmp/verify.so
               if sudo debugfs -R "dump $vpath /tmp/softomx.so" "$img" >/dev/null 2>&1 && sudo test -s /tmp/softomx.so; then
                 echo "IMG: $img has $vpath ($(sudo stat -c %s /tmp/softomx.so) bytes)"
-                echo "=== DISASM begin ==="
-                objdump -d -M intel --start-address=0x12c30 --stop-address=0x12fd0 /tmp/softomx.so 2>/dev/null | head -420 || true
-                echo "=== DISASM end ==="
                 sudo chmod 644 /tmp/softomx.so
                 python3 scripts/patch_softomx.py /tmp/softomx.so /tmp/softomx_patched.so || true
                 if [ -f /tmp/softomx_patched.so ]; then
