@@ -101,13 +101,14 @@ jobs:
           fi
           # Make sure dbus is up (Waydroid/container tooling needs it).
           sudo service dbus start 2>&1 | tail -2 || sudo dbus-daemon --system 2>&1 | tail -2 || true
-          # Waydroid/Weston expect a pulseaudio socket; provide a stub if absent.
-          pulseaudio --start 2>&1 | tail -2 || true
-          if [ ! -S /run/user/$(id -u)/pulse/native ]; then
-            sudo mkdir -p /run/user/$(id -u)/pulse
-            sudo touch /run/user/$(id -u)/pulse/native
-            sudo chmod 666 /run/user/$(id -u)/pulse/native
+          # Waydroid requires a pulse socket to mount into the container. On a
+          # headless runner there is no real audio, so provide a dummy that points
+          # at /dev/null (proven workaround; see waydroid issue #1693).
+          sudo mkdir -p /run/user/$(id -u)/pulse
+          if [ ! -e /run/user/$(id -u)/pulse/native ]; then
+            sudo ln -sf /dev/null /run/user/$(id -u)/pulse/native
           fi
+          sudo chown -h $(id -u):$(id -g) /run/user/$(id -u)/pulse /run/user/$(id -u)/pulse/native 2>/dev/null || true
           # Waydroid repo (Ubuntu 24.04 is not in the "official tier"; use noble).
           curl -fsSL https://repo.waydro.id | sudo bash -s noble 2>&1 | tail -5
           sudo apt-get update -qq
@@ -174,6 +175,14 @@ jobs:
           sudo chmod 755 /dev/binderfs 2>/dev/null || true
           sudo chmod 666 /dev/binder /dev/hwbinder /dev/vndbinder 2>/dev/null || true
           for n in /dev/binderfs/*; do sudo chmod 666 "$n" 2>/dev/null || true; done
+
+          # Waydroid needs a pulse socket to mount into the container. On a headless
+          # runner there is no real audio, so provide a dummy pointing at /dev/null.
+          mkdir -p "$XDG_RUNTIME_DIR/pulse"
+          if [ ! -e "$XDG_RUNTIME_DIR/pulse/native" ]; then
+            ln -sf /dev/null "$XDG_RUNTIME_DIR/pulse/native"
+          fi
+          export PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/pulse"
 
           echo "=== starting waydroid container ==="
           sudo waydroid container start 2>&1 | tail -30 || true
