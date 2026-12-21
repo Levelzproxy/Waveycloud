@@ -162,35 +162,38 @@ jobs:
           # Waydroid's SoftVideoEncoderOMXComponent CHECK only passes when
           # ro.hardware.egl == mesa, but this image uses egl=angle, which makes every
           # surface-input MediaCodec encode (scrcpy, screenrecord) abort the OMX process.
+          # vendor.img is full, so overwrite the file's existing blocks in place (debugfs).
           echo "=== patching libstagefright_softomx in Waydroid images ==="
+          which debugfs dumpe2fs >/dev/null 2>&1 || sudo apt-get install -y -qq e2fsprogs >/dev/null 2>&1 || true
           sudo ls -la /var/lib/waydroid/images 2>&1 | head -20 || true
           sudo file /var/lib/waydroid/images/*.img 2>&1 | head -10 || true
-          sudo mkdir -p /mnt/wdimg
           PATCHED=0
           for img in /var/lib/waydroid/images/*.img; do
             [ -f "$img" ] || continue
-            if ! sudo mount -o loop,rw "$img" /mnt/wdimg 2>/dev/null; then
-              echo "IMG: mount failed for $img (type: $(sudo file -b "$img" 2>/dev/null || true))"
-              continue
-            fi
-            SRC=""
-            for cand in /mnt/wdimg/lib/libstagefright_softomx.so /mnt/wdimg/vendor/lib/libstagefright_softomx.so /mnt/wdimg/system/lib/libstagefright_softomx.so /mnt/wdimg/system/vendor/lib/libstagefright_softomx.so; do
-              if [ -f "$cand" ]; then SRC="$cand"; break; fi
-            done
-            echo "IMG: $img mounted, SRC=$SRC"
-            if [ -n "$SRC" ]; then
-              sudo cp "$SRC" /tmp/softomx.so
-              sudo chmod 644 /tmp/softomx.so
-              rm -f /tmp/softomx_patched.so
-              python3 scripts/patch_softomx.py /tmp/softomx.so /tmp/softomx_patched.so || true
-              if [ -f /tmp/softomx_patched.so ]; then
-                sudo cp /tmp/softomx_patched.so "$SRC" && PATCHED=1
-                cp /tmp/softomx_patched.so "$GITHUB_WORKSPACE/.softomx_patched.so"
-                md5sum "$SRC" /tmp/softomx_patched.so 2>/dev/null | head -2 || true
-                echo "IMG: patched $SRC in $img"
+            for vpath in /lib/libstagefright_softomx.so /vendor/lib/libstagefright_softomx.so /system/lib/libstagefright_softomx.so; do
+              sudo rm -f /tmp/softomx.so /tmp/softomx_patched.so /tmp/verify.so
+              if sudo debugfs -R "dump $vpath /tmp/softomx.so" "$img" >/dev/null 2>&1 && sudo test -s /tmp/softomx.so; then
+                echo "IMG: $img has $vpath ($(sudo stat -c %s /tmp/softomx.so) bytes)"
+                sudo chmod 644 /tmp/softomx.so
+                python3 scripts/patch_softomx.py /tmp/softomx.so /tmp/softomx_patched.so || true
+                if [ -f /tmp/softomx_patched.so ]; then
+                  sudo chmod 644 /tmp/softomx_patched.so
+                  if sudo python3 scripts/patch_softomx_image.py "$img" "$vpath" /tmp/softomx_patched.so; then
+                    sudo debugfs -R "dump $vpath /tmp/verify.so" "$img" >/dev/null 2>&1 || true
+                    sudo md5sum /tmp/softomx_patched.so /tmp/verify.so 2>/dev/null || true
+                    if [ -f /tmp/verify.so ] && cmp -s /tmp/softomx_patched.so /tmp/verify.so; then
+                      PATCHED=1
+                      cp /tmp/softomx_patched.so "$GITHUB_WORKSPACE/.softomx_patched.so" || true
+                      md5sum "$GITHUB_WORKSPACE/.softomx_patched.so" > "$GITHUB_WORKSPACE/.softomx_md5" || true
+                      echo "IMG: patched $vpath in $img (verified)"
+                    else
+                      echo "IMG: verification FAILED for $vpath in $img"
+                    fi
+                  fi
+                fi
+                break
               fi
-            fi
-            sudo umount /mnt/wdimg || sudo umount -l /mnt/wdimg || true
+            done
           done
           echo "IMG: PATCHED=$PATCHED"
           echo "$PATCHED" > "$GITHUB_WORKSPACE/.softomx_flag"
@@ -420,19 +423,20 @@ jobs:
           adb -s "$SERIAL" shell 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
           adb -s "$SERIAL" push /tmp/ClientAppSettings.json /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json 2>/dev/null || true
           echo "=== write FFlags via host rootfs ==="
-          APP_UID=$(adb -s "$SERIAL" shell stat -c '%u:%g' /data/data/com.roblox.client 2>/dev/null | tr -d '\r' || true)
-          echo "APP_UID=$APP_UID"
-          for D in /var/lib/waydroid/data/data/com.roblox.client/files/exe/ClientSettings /var/lib/waydroid/rootfs/data/data/com.roblox.client/files/exe/ClientSettings; do
-            BASE="${D%/files/exe/ClientSettings}"
-            if sudo test -d "$BASE"; then
-              sudo mkdir -p "$D"
-              sudo cp /tmp/ClientAppSettings.json "$D/ClientAppSettings.json"
-              [ -n "$APP_UID" ] && sudo chown "$APP_UID" "$D/ClientAppSettings.json" "$D" || true
-              sudo chmod 644 "$D/ClientAppSettings.json"
-              echo "FFLAGS written: $D"
-              break
-            fi
-          done
+          UID_NUM=$(adb -s "$SERIAL" shell dumpsys package com.roblox.client 2>/dev/null | tr -d '\r' | sed -n 's/.*userId=\([0-9]*\).*/\1/p' | head -1 || true)
+          echo "APP_UID_NUM=$UID_NUM"
+          sudo ls -la /var/lib/waydroid /var/lib/waydroid/rootfs 2>&1 | head -30 || true
+          RBXDATA=$(sudo find /var/lib/waydroid -maxdepth 7 -type d -path '*/com.roblox.client' 2>/dev/null | head -1 || true)
+          echo "RBXDATA=$RBXDATA"
+          if [ -n "$RBXDATA" ]; then
+            D="$RBXDATA/files/exe/ClientSettings"
+            sudo mkdir -p "$D"
+            sudo cp /tmp/ClientAppSettings.json "$D/ClientAppSettings.json"
+            if [ -n "$UID_NUM" ]; then sudo chown -R "$UID_NUM:$UID_NUM" "$RBXDATA/files" || true; fi
+            sudo chmod 755 "$RBXDATA" "$RBXDATA/files" "$RBXDATA/files/exe" "$D" 2>/dev/null || true
+            sudo chmod 644 "$D/ClientAppSettings.json"
+            echo "FFLAGS written: $D/ClientAppSettings.json"
+          fi
           adb -s "$SERIAL" shell 'cat /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json 2>&1' | head -2 || true
 
       - name: Start stream and public link
