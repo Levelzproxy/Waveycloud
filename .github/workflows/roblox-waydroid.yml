@@ -372,19 +372,18 @@ jobs:
           echo "--- launching Roblox via am start ---"
           echo "=== installed activities ==="
           adb -s "$SERIAL" shell dumpsys package com.roblox.client 2>/dev/null | grep -iE "ActivitySplash|ActivityNativeMain|ActivityProtocolLaunch|LauncherAlias" | head -20 || true
-          for attempt in 1 2 3; do
-            echo "trying ActivitySplash (attempt $attempt)"
-            adb -s "$SERIAL" shell am start -n "com.roblox.client/com.roblox.client.startup.ActivitySplash" 2>&1 || true
-            sleep 6
-            if adb -s "$SERIAL" shell pidof com.roblox.client 2>/dev/null | grep -q .; then echo "Roblox running via ActivitySplash"; break; fi
-          done
+          sleep 10
           if ! adb -s "$SERIAL" shell pidof com.roblox.client 2>/dev/null | grep -q .; then
-            for act in com.roblox.client.ActivityNativeMain com.roblox.client.ActivityProtocolLaunch; do
-              echo "trying $act"
-              adb -s "$SERIAL" shell am start -n "com.roblox.client/$act" 2>&1 || true
-              sleep 6
-              if adb -s "$SERIAL" shell pidof com.roblox.client 2>/dev/null | grep -q .; then echo "Roblox running via $act"; break; fi
-            done
+            echo "trying ActivityProtocolLaunch with roblox:// URI"
+            adb -s "$SERIAL" shell am start -a android.intent.action.VIEW -d "roblox://" com.roblox.client/com.roblox.client.ActivityProtocolLaunch 2>&1 || true
+            sleep 8
+            adb -s "$SERIAL" shell pidof com.roblox.client && echo "Roblox running via protocol (uri)" || echo "Roblox not running (uri)"
+          fi
+          if ! adb -s "$SERIAL" shell pidof com.roblox.client 2>/dev/null | grep -q .; then
+            echo "trying monkey"
+            adb -s "$SERIAL" shell monkey -p com.roblox.client -c android.intent.category.LAUNCHER 1 2>&1 || true
+            sleep 8
+            adb -s "$SERIAL" shell pidof com.roblox.client && echo "Roblox running via monkey" || echo "Roblox not running (monkey)"
           fi
           sleep 6
           echo "=== logcat (roblox/crash) ==="
