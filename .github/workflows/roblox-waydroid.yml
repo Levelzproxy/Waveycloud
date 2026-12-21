@@ -157,6 +157,43 @@ jobs:
           # Prefer the GLES renderer path (better gralloc/YUV support for scrcpy).
           sudo waydroid prop set persist.waydroid.renderer gles 2>&1 | tail -3 || true
           sudo waydroid prop set persist.waydroid.vulkan true 2>&1 | tail -3 || true
+          # Patch the software H.264 encoder inside the Waydroid vendor image on the
+          # host (lxc-attach is broken here, so do it offline before the container starts).
+          # Waydroid's SoftVideoEncoderOMXComponent CHECK only passes when
+          # ro.hardware.egl == mesa, but this image uses egl=angle, which makes every
+          # surface-input MediaCodec encode (scrcpy, screenrecord) abort the OMX process.
+          echo "=== patching libstagefright_softomx in Waydroid images ==="
+          sudo ls -la /var/lib/waydroid/images 2>&1 | head -20 || true
+          sudo file /var/lib/waydroid/images/*.img 2>&1 | head -10 || true
+          sudo mkdir -p /mnt/wdimg
+          PATCHED=0
+          for img in /var/lib/waydroid/images/*.img; do
+            [ -f "$img" ] || continue
+            if ! sudo mount -o loop,rw "$img" /mnt/wdimg 2>/dev/null; then
+              echo "IMG: mount failed for $img (type: $(sudo file -b "$img" 2>/dev/null || true))"
+              continue
+            fi
+            SRC=""
+            for cand in /mnt/wdimg/lib/libstagefright_softomx.so /mnt/wdimg/vendor/lib/libstagefright_softomx.so /mnt/wdimg/system/lib/libstagefright_softomx.so /mnt/wdimg/system/vendor/lib/libstagefright_softomx.so; do
+              if [ -f "$cand" ]; then SRC="$cand"; break; fi
+            done
+            echo "IMG: $img mounted, SRC=$SRC"
+            if [ -n "$SRC" ]; then
+              sudo cp "$SRC" /tmp/softomx.so
+              sudo chmod 644 /tmp/softomx.so
+              rm -f /tmp/softomx_patched.so
+              python3 scripts/patch_softomx.py /tmp/softomx.so /tmp/softomx_patched.so || true
+              if [ -f /tmp/softomx_patched.so ]; then
+                sudo cp /tmp/softomx_patched.so "$SRC" && PATCHED=1
+                cp /tmp/softomx_patched.so "$GITHUB_WORKSPACE/.softomx_patched.so"
+                md5sum "$SRC" /tmp/softomx_patched.so 2>/dev/null | head -2 || true
+                echo "IMG: patched $SRC in $img"
+              fi
+            fi
+            sudo umount /mnt/wdimg || sudo umount -l /mnt/wdimg || true
+          done
+          echo "IMG: PATCHED=$PATCHED"
+          echo "$PATCHED" > "$GITHUB_WORKSPACE/.softomx_flag"
 
       - name: Start headless compositor and Waydroid
         run: |
@@ -327,93 +364,27 @@ jobs:
           adb -s "$SERIAL" shell settings put system accelerometer_rotation 0 || true
           adb -s "$SERIAL" shell settings put system user_rotation 0 || true
 
-          echo "=== seccomp policy for OMX software encoder ==="
-          adb -s "$SERIAL" shell 'ls -l /system/etc/seccomp_policy/ 2>&1' || true
-          adb -s "$SERIAL" shell 'cat /system/etc/seccomp_policy/mediacodec.policy 2>&1' | head -60 || true
-          sudo lxc-attach -n waydroid -- /system/bin/sh -c 'mount -o remount,rw /system 2>/dev/null || true; for f in /system/etc/seccomp_policy/mediacodec.policy /system/etc/seccomp_policy/mediaswcodec.policy /system/etc/seccomp_policy/mediaextractor.policy; do [ -f "$f" ] || continue; for sy in sysinfo sched_setaffinity sched_getaffinity getrandom; do grep -q "^$sy:" "$f" || echo "$sy: 1" >> "$f"; done; done; echo ---patched---; tail -n 14 /system/etc/seccomp_policy/mediacodec.policy' 2>&1 | tail -30 || true
-
-          echo "=== bypass SoftVideoEncoderOMXComponent CHECK (Waydroid egl=angle bug) ==="
-          adb -s "$SERIAL" shell 'getprop ro.hardware.egl; ls /vendor/lib/egl /vendor/lib64/egl 2>&1 | head -20' || true
-          which objdump >/dev/null 2>&1 || (sudo apt-get install -y -qq binutils >/dev/null 2>&1 || true)
-          if adb -s "$SERIAL" pull /vendor/lib/libstagefright_softomx.so /tmp/softomx.so 2>&1 | tail -1; then
-            cat > /tmp/patch_softomx.py <<'PY'
-          import re, subprocess, struct, sys
-          so=sys.argv[1] if len(sys.argv)>1 else '/tmp/softomx.so'
-          out_so=sys.argv[2] if len(sys.argv)>2 else '/tmp/softomx_patched.so'
-          dis=subprocess.run(['objdump','-d','-M','intel',so],capture_output=True,text=True).stdout
-          if not dis: print('PATCH: no objdump output'); sys.exit(1)
-          func_re=re.compile(r'^([0-9a-fA-F]+) <([^>]+)>:$')
-          insn_re=re.compile(r'^\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{2} )+)\s*(\S+)\s*(.*)$')
-          cur=None; funcs={}
-          for line in dis.splitlines():
-              m=func_re.match(line)
-              if m: cur=m.group(2); funcs[cur]=[]; continue
-              if cur is None: continue
-              m=insn_re.match(line)
-              if not m: continue
-              funcs[cur].append((int(m.group(1),16), m.group(2).split(), m.group(3), m.group(4).strip()))
-          cands=[k for k in funcs if 'SoftVideoEncoderOMXComponent' in k and 'internalGetParameter' in k]
-          print('PATCH: funcs', cands)
-          if not cands: sys.exit(1)
-          insns=funcs[cands[0]]
-          ci=None
-          for i,(a,raw,mn,op) in enumerate(insns):
-              if mn=='call' and '__android_log_assert' in op: ci=i; break
-          if ci is None:
-              print('PATCH: no call __android_log_assert in function'); sys.exit(1)
-          ca, craw = insns[ci][0], len(insns[ci][1]); cend=ca+craw
-          print('PATCH: assert call at', hex(ca), insns[ci][3])
-          patch=None
-          for i in range(ci-1, max(-1, ci-80), -1):
-              a,raw,mn,op=insns[i]
-              if mn=='jmp' or not mn.startswith('j'): continue
-              m2=re.match(r'([0-9a-fA-F]+)', op)
-              if not m2: continue
-              tgt=int(m2.group(1),16)
-              if cend <= tgt <= cend+64: patch=('jmp',i,tgt); break
-          if patch is None:
-              for i in range(ci-1, max(-1, ci-80), -1):
-                  a,raw,mn,op=insns[i]
-                  if mn=='jmp' or not mn.startswith('j'): continue
-                  m2=re.match(r'([0-9a-fA-F]+)', op)
-                  if not m2: continue
-                  tgt=int(m2.group(1),16)
-                  if a < tgt <= ca and ca - tgt <= 64: patch=('nop',i,tgt); break
-          if patch is None:
-              print('PATCH: no safe jcc found - NOT patching'); sys.exit(1)
-          kind,idx,tgt=patch
-          a,raw,mn,op=insns[idx]
-          print('PATCH: chosen', kind, hex(a), mn, op)
-          rl=subprocess.run(['readelf','-l','-W',so],capture_output=True,text=True).stdout
-          segs=[]
-          for line in rl.splitlines():
-              m=re.match(r'\s*LOAD\s+0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+0x[0-9a-fA-F]+\s+0x([0-9a-fA-F]+)', line)
-              if m: segs.append((int(m.group(1),16),int(m.group(2),16),int(m.group(3),16)))
-          def foff(v):
-              for off,va,fsz in segs:
-                  if va <= v < va+fsz: return off+(v-va)
-              return None
-          data=bytearray(open(so,'rb').read())
-          if kind=='jmp':
-              o=foff(a); b=bytes(data[o:o+6]); print('PATCH: bytes', b.hex())
-              if 0x70 <= b[0] <= 0x7f:
-                  data[o]=0xEB
-              elif b[0]==0x0F and 0x80 <= b[1] <= 0x8F:
-                  rel=tgt-(a+5); data[o]=0xE9; data[o+1:o+5]=struct.pack('<i',rel)
-              else:
-                  print('PATCH: unexpected jcc opcode'); sys.exit(1)
-          else:
-              o=foff(a); n=len(insns[idx][1])
-              for k in range(n): data[o+k]=0x90
-          open(out_so,'wb').write(bytes(data))
-          print('PATCH: wrote', out_so, 'size', len(data))
-          PY
-            python3 /tmp/patch_softomx.py || true
-            if [ -f /tmp/softomx_patched.so ]; then
-              adb -s "$SERIAL" push /tmp/softomx_patched.so /data/local/tmp/softomx_patched.so 2>&1 | tail -1 || true
-              sudo lxc-attach -n waydroid -- /system/bin/sh -c 'mount -o bind /data/local/tmp/softomx_patched.so /vendor/lib/libstagefright_softomx.so 2>&1 && echo BIND_OK || { mount -o remount,rw /vendor 2>/dev/null; cp /data/local/tmp/softomx_patched.so /vendor/lib/libstagefright_softomx.so && echo COPY_OK; }' 2>&1 | tail -3 || true
-              adb -s "$SERIAL" shell 'pkill -f android.hardware.media.omx 2>/dev/null; md5sum /vendor/lib/libstagefright_softomx.so' 2>&1 | tail -2 || true
-              md5sum /tmp/softomx_patched.so | tail -1
+          echo "=== softomx patch status ==="
+          adb -s "$SERIAL" shell 'getprop ro.hardware.egl; getprop ro.build.type; md5sum /vendor/lib/libstagefright_softomx.so' 2>&1 | tr -d '\r' || true
+          echo "IMG_FLAG=$(cat "$GITHUB_WORKSPACE/.softomx_flag" 2>/dev/null || echo missing)"
+          cat "$GITHUB_WORKSPACE/.softomx_md5" 2>/dev/null || true
+          if [ -f "$GITHUB_WORKSPACE/.softomx_patched.so" ]; then md5sum "$GITHUB_WORKSPACE/.softomx_patched.so" || true; fi
+          if [ "$(cat "$GITHUB_WORKSPACE/.softomx_flag" 2>/dev/null || echo 0)" != "1" ]; then
+            echo "=== fallback: patch softomx at runtime ==="
+            adb -s "$SERIAL" pull /vendor/lib/libstagefright_softomx.so /tmp/softomx_rt.so 2>&1 | tail -1 || true
+            rm -f /tmp/softomx_rt_patched.so
+            python3 scripts/patch_softomx.py /tmp/softomx_rt.so /tmp/softomx_rt_patched.so || true
+            if [ -f /tmp/softomx_rt_patched.so ]; then
+              adb -s "$SERIAL" push /tmp/softomx_rt_patched.so /data/local/tmp/softomx_patched.so 2>&1 | tail -1 || true
+              echo "--- root options ---"
+              adb -s "$SERIAL" shell 'which su 2>&1; su 0 id 2>&1' 2>&1 | tr -d '\r' | head -4 || true
+              sudo lxc-attach -P /var/lib/waydroid/lxc -n waydroid -- /system/bin/sh -c 'id' 2>&1 | tail -1 || true
+              adb -s "$SERIAL" shell 'su 0 sh -c "mount -o rw,remount /vendor 2>/dev/null; cp /data/local/tmp/softomx_patched.so /vendor/lib/libstagefright_softomx.so && echo SU_COPY_OK; md5sum /vendor/lib/libstagefright_softomx.so"' 2>&1 | tr -d '\r' | tail -3 || true
+              sudo lxc-attach -P /var/lib/waydroid/lxc -n waydroid -- /system/bin/sh -c 'mount -o rw,remount /vendor 2>/dev/null; cp /data/local/tmp/softomx_patched.so /vendor/lib/libstagefright_softomx.so && echo LXC_COPY_OK; md5sum /vendor/lib/libstagefright_softomx.so' 2>&1 | tail -3 || true
+              if sudo test -f /var/lib/waydroid/rootfs/vendor/lib/libstagefright_softomx.so; then
+                sudo cp /tmp/softomx_rt_patched.so /var/lib/waydroid/rootfs/vendor/lib/libstagefright_softomx.so && echo ROOTFS_COPY_OK || true
+              fi
+              adb -s "$SERIAL" shell 'md5sum /vendor/lib/libstagefright_softomx.so' 2>&1 | tr -d '\r' || true
             fi
           fi
 
@@ -448,6 +419,21 @@ jobs:
           sudo lxc-attach -n waydroid -- /system/bin/sh -c "echo '$B64' | base64 -d > /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json" 2>/dev/null || true
           adb -s "$SERIAL" shell 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
           adb -s "$SERIAL" push /tmp/ClientAppSettings.json /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json 2>/dev/null || true
+          echo "=== write FFlags via host rootfs ==="
+          APP_UID=$(adb -s "$SERIAL" shell stat -c '%u:%g' /data/data/com.roblox.client 2>/dev/null | tr -d '\r' || true)
+          echo "APP_UID=$APP_UID"
+          for D in /var/lib/waydroid/data/data/com.roblox.client/files/exe/ClientSettings /var/lib/waydroid/rootfs/data/data/com.roblox.client/files/exe/ClientSettings; do
+            BASE="${D%/files/exe/ClientSettings}"
+            if sudo test -d "$BASE"; then
+              sudo mkdir -p "$D"
+              sudo cp /tmp/ClientAppSettings.json "$D/ClientAppSettings.json"
+              [ -n "$APP_UID" ] && sudo chown "$APP_UID" "$D/ClientAppSettings.json" "$D" || true
+              sudo chmod 644 "$D/ClientAppSettings.json"
+              echo "FFLAGS written: $D"
+              break
+            fi
+          done
+          adb -s "$SERIAL" shell 'cat /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json 2>&1' | head -2 || true
 
       - name: Start stream and public link
         run: |
