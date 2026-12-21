@@ -112,6 +112,11 @@ jobs:
           curl -fsSL https://repo.waydro.id | sudo bash -s noble 2>&1 | tail -5
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y waydroid
+          # Patch seccomp now that waydroid (and its profile) is installed.
+          for f in /usr/lib/waydroid/data/configs/waydroid.seccomp /usr/share/waydroid/data/configs/waydroid.seccomp; do
+            [ -f "$f" ] || continue
+            sudo sed -i -E '/^[[:space:]]*(_sysctl|stime)[[:space:]]*$/d' "$f"
+          done
           which waydroid weston adb node
           waydroid --version 2>&1 | head -3 || true
           echo "seccomp profile:"; grep -n '_sysctl\|stime' /usr/lib/waydroid/data/configs/waydroid.seccomp || echo '(removed)'
