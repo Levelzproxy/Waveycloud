@@ -83,7 +83,7 @@ jobs:
           ls -l /dev/binder /dev/hwbinder /dev/vndbinder /dev/binderfs 2>&1 || true
 
           sudo apt-get update -qq
-          sudo apt-get install -y -qq curl ca-certificates wget gnupg weston adb nodejs npm git python3 dnsmasq apparmor iptables iproute2 dbus-x11
+          sudo apt-get install -y -qq curl ca-certificates wget gnupg weston adb nodejs npm git python3 dnsmasq apparmor iptables iproute2 dbus-x11 pulseaudio
           adb start-server 2>&1 | tail -2 || true
           # Fix Waydroid on newer kernels: the seccomp profile references syscalls
           # (e.g. _sysctl, stime) that no longer resolve, which makes LXC fail to
@@ -101,6 +101,13 @@ jobs:
           fi
           # Make sure dbus is up (Waydroid/container tooling needs it).
           sudo service dbus start 2>&1 | tail -2 || sudo dbus-daemon --system 2>&1 | tail -2 || true
+          # Waydroid/Weston expect a pulseaudio socket; provide a stub if absent.
+          pulseaudio --start 2>&1 | tail -2 || true
+          if [ ! -S /run/user/$(id -u)/pulse/native ]; then
+            sudo mkdir -p /run/user/$(id -u)/pulse
+            sudo touch /run/user/$(id -u)/pulse/native
+            sudo chmod 666 /run/user/$(id -u)/pulse/native
+          fi
           # Waydroid repo (Ubuntu 24.04 is not in the "official tier"; use noble).
           curl -fsSL https://repo.waydro.id | sudo bash -s noble 2>&1 | tail -5
           sudo apt-get update -qq
