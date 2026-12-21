@@ -154,6 +154,9 @@ jobs:
           echo "--- waydroid.cfg ---"
           sudo cat "$CFG"
           sudo waydroid upgrade --offline 2>&1 | tail -15
+          # Prefer the GLES renderer path (better gralloc/YUV support for scrcpy).
+          sudo waydroid prop set persist.waydroid.renderer gles 2>&1 | tail -3 || true
+          sudo waydroid prop set persist.waydroid.vulkan true 2>&1 | tail -3 || true
 
       - name: Start headless compositor and Waydroid
         run: |
@@ -217,13 +220,14 @@ jobs:
             exit 1
           fi
           echo "--- enabling adb over tcp ---"
-          sudo waydroid shell "setprop service.adb.tcp.port 5555" 2>&1 | tail -3 || true
-          sudo waydroid shell "stop adbd; start adbd" 2>&1 | tail -5 || true
+          sudo waydroid shell /system/bin/sh -c 'setprop service.adb.tcp.port 5555' 2>&1 | tail -3 || true
+          sudo waydroid shell /system/bin/sh -c 'stop adbd; start adbd' 2>&1 | tail -5 || true
           # Pre-authorize host adb key (avoids unauthorized state in headless run).
           if [ -f "$HOME/.android/adbkey.pub" ]; then
-            sudo waydroid shell "mkdir -p /data/misc/adb" 2>&1 | tail -2 || true
-            sudo waydroid shell "cat > /data/misc/adb/adb_keys" < "$HOME/.android/adbkey.pub" 2>&1 | tail -2 || true
-            sudo waydroid shell "chmod 640 /data/misc/adb/adb_keys" 2>&1 | tail -2 || true
+            sudo waydroid shell /system/bin/sh -c 'mkdir -p /data/misc/adb' 2>&1 | tail -2 || true
+            KEY=$(cat "$HOME/.android/adbkey.pub")
+            sudo waydroid shell /system/bin/sh -c "printf '%s\n' '$KEY' > /data/misc/adb/adb_keys" 2>&1 | tail -2 || true
+            sudo waydroid shell /system/bin/sh -c 'chmod 640 /data/misc/adb/adb_keys' 2>&1 | tail -2 || true
           fi
           sleep 8
           waydroid adb connect 2>&1 | tail -10 || true
@@ -234,8 +238,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "=== enabling adb over tcp (Waydroid 1.6+ needs this) ==="
-          sudo waydroid shell "setprop service.adb.tcp.port 5555" 2>&1 | tail -3 || true
-          sudo waydroid shell "stop adbd; start adbd" 2>&1 | tail -5 || true
+          sudo waydroid shell /system/bin/sh -c 'setprop service.adb.tcp.port 5555' 2>&1 | tail -3 || true
+          sudo waydroid shell /system/bin/sh -c 'stop adbd; start adbd' 2>&1 | tail -5 || true
           sleep 8
           adb start-server 2>&1 | tail -2 || true
           echo "=== waydroid adb connect ==="
@@ -349,6 +353,9 @@ jobs:
           adb -s "$SERIAL" root >/dev/null 2>&1 || true
           sleep 3
           adb -s "$SERIAL" wait-for-device || true
+          sudo waydroid shell /system/bin/sh -c 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
+          B64=$(base64 -w0 /tmp/ClientAppSettings.json)
+          sudo waydroid shell /system/bin/sh -c "echo '$B64' | base64 -d > /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json" 2>/dev/null || true
           adb -s "$SERIAL" shell 'mkdir -p /data/data/com.roblox.client/files/exe/ClientSettings' 2>/dev/null || true
           adb -s "$SERIAL" push /tmp/ClientAppSettings.json /data/data/com.roblox.client/files/exe/ClientSettings/ClientAppSettings.json 2>/dev/null || true
 
@@ -362,9 +369,34 @@ jobs:
           adb -s "$SERIAL" shell wm dismiss-keyguard >/dev/null 2>&1 || true
           adb -s "$SERIAL" shell input keyevent 82 >/dev/null 2>&1 || true
           adb -s "$SERIAL" shell input swipe $((W/2)) $((H*3/4)) $((W/2)) $((H/8)) 100 >/dev/null 2>&1 || true
-          adb -s "$SERIAL" shell monkey -p com.roblox.client -c android.intent.category.LAUNCHER 1 2>&1 || true
-          sleep 15
+          echo "--- launching Roblox via am start ---"
+          adb -s "$SERIAL" shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.roblox.client 2>&1 || true
+          sleep 3
+          adb -s "$SERIAL" shell am start -n com.roblox.client/com.roblox.client.startup.ActivitySplash 2>&1 || true
+          sleep 12
           adb -s "$SERIAL" shell pidof com.roblox.client && echo "Roblox running" || echo "Roblox not running"
+          echo "--- launch activities ---"
+          adb -s "$SERIAL" shell pm dump com.roblox.client 2>/dev/null | grep -i 'ActivitySplash\|ActivityNativeMain' | head -5 || true
+
+          echo "=== display/power diagnostics ==="
+          adb -s "$SERIAL" shell dumpsys power 2>/dev/null | grep -iE 'Display Power|mWakefulness|screen_brightness' | head -20 || true
+          adb -s "$SERIAL" shell dumpsys display 2>/dev/null | grep -iE 'mScreenState|mScreenBrightness|mDisplayState' | head -20 || true
+          adb -s "$SERIAL" exec-out screencap -p > /tmp/screen.png 2>/dev/null || true
+          ls -l /tmp/screen.png 2>/dev/null || true
+          python3 - <<'PY'
+          try:
+              from PIL import Image
+              im = Image.open('/tmp/screen.png')
+              print('screenshot size:', im.size)
+              extrema = im.convert('L').getextrema()
+              print('luminance extrema:', extrema)
+              if extrema[1] - extrema[0] < 8:
+                  print('SCREEN APPEARS ALL BLACK')
+              else:
+                  print('SCREEN HAS CONTENT')
+          except Exception as e:
+              print('screenshot check failed:', e)
+          PY
 
           if ! command -v cloudflared >/dev/null 2>&1; then
             curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
@@ -454,5 +486,9 @@ jobs:
             echo ""
             echo "The link stops when this job ends or you cancel the run."
           } >> "$GITHUB_STEP_SUMMARY"
+          echo "=== ws-scrcpy log tail ==="
+          tail -n 40 /tmp/ws.log 2>/dev/null || true
+          echo "=== keyd log tail ==="
+          tail -n 20 /tmp/keyd.log 2>/dev/null || true
           echo "READY: $STREAM"
           while true; do sleep 300; echo "alive $(date +%H:%M:%S)"; done
