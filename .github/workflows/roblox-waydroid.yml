@@ -83,7 +83,7 @@ jobs:
           ls -l /dev/binder /dev/hwbinder /dev/vndbinder /dev/binderfs 2>&1 || true
 
           sudo apt-get update -qq
-          sudo apt-get install -y -qq curl ca-certificates wget gnupg weston adb nodejs npm git python3 dnsmasq apparmor iptables iproute2 dbus-x11 pulseaudio
+          sudo apt-get install -y -qq curl ca-certificates wget gnupg weston adb nodejs npm git python3 python3-pil dnsmasq apparmor iptables iproute2 dbus-x11 pulseaudio
           adb start-server 2>&1 | tail -2 || true
           # Fix Waydroid on newer kernels: the seccomp profile references syscalls
           # (e.g. _sysctl, stime) that no longer resolve, which makes LXC fail to
@@ -520,4 +520,51 @@ jobs:
           echo "=== resolve launcher ==="
           adb -s "$SERIAL" shell cmd package resolve-activity -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.roblox.client 2>&1 | head -20 || true
           echo "READY: $STREAM"
-          while true; do sleep 300; echo "alive $(date +%H:%M:%S)"; done
+          echo "=== stream probe (headless WebSocket client, like the browser) ==="
+          cat > /tmp/probe.js <<'JS'
+          const WebSocket = require('/tmp/ws-scrcpy/node_modules/ws');
+          const udid = process.argv[2];
+          const url = 'ws://127.0.0.1:8002/?action=proxy-adb&remote=' + encodeURIComponent('tcp:8886') + '&udid=' + encodeURIComponent(udid);
+          function settings() {
+            const b = Buffer.alloc(36);
+            let o = 0;
+            b.writeUInt8(101, o); o += 1;
+            b.writeInt32BE(800000, o); o += 4;
+            b.writeInt32BE(15, o); o += 4;
+            b.writeInt8(2, o); o += 1;
+            b.writeInt16BE(2048, o); o += 2;
+            b.writeInt16BE(2048, o); o += 2;
+            b.writeInt16BE(0, o); o += 2;
+            b.writeInt16BE(0, o); o += 2;
+            b.writeInt16BE(0, o); o += 2;
+            b.writeInt16BE(0, o); o += 2;
+            b.writeInt8(0, o); o += 1;
+            b.writeInt8(-1, o); o += 1;
+            b.writeInt32BE(0, o); o += 4;
+            b.writeInt32BE(0, o); o += 4;
+            b.writeInt32BE(0, o); o += 4;
+            return b;
+          }
+          let frames = 0, bytes = 0, sent = false;
+          const ws = new WebSocket(url);
+          ws.on('open', () => { console.log('PROBE open'); setTimeout(() => { if (!sent) { sent = true; console.log('PROBE sending settings (no initial info yet)'); ws.send(settings()); } }, 3000); });
+          ws.on('message', (data) => {
+            const buf = Buffer.from(data);
+            const magic = buf.slice(0, 14).toString('latin1');
+            if (magic === 'scrcpy_initial') { console.log('PROBE got initial info bytes=' + buf.length); if (!sent) { sent = true; ws.send(settings()); console.log('PROBE sent video settings'); } return; }
+            if (magic === 'scrcpy_message') { console.log('PROBE device message bytes=' + buf.length); return; }
+            frames++; bytes += buf.length;
+            if (frames <= 3) console.log('PROBE video chunk len=' + buf.length + ' head=' + buf.slice(0, 12).toString('hex'));
+          });
+          ws.on('error', (e) => console.log('PROBE error: ' + e.message));
+          ws.on('close', (c) => console.log('PROBE closed code=' + c));
+          setTimeout(() => { console.log('PROBE done frames=' + frames + ' bytes=' + bytes); try { ws.close(); } catch (e) {} process.exit(0); }, 15000);
+          JS
+          node /tmp/probe.js "$SERIAL" 2>&1 || true
+          echo "--- scrcpy server process ---"
+          adb -s "$SERIAL" shell ps -A 2>/dev/null | grep -iE "scrcpy|app_process" || true
+          echo "--- codec/media logcat after probe ---"
+          adb -s "$SERIAL" logcat -d 2>/dev/null | grep -iE "scrcpy|MediaCodec|ACodec|CCodec|C2|OMX|encoder|configure|video/avc|app_process|Failed to allocate|842094169|GraphicBuffer|permission" | tail -80 || true
+          echo "--- ws-scrcpy log after probe ---"
+          tail -n 60 /tmp/ws.log 2>/dev/null || true
+          while true; do sleep 30; echo "alive $(date +%H:%M:%S)"; tail -n 8 /tmp/ws.log 2>/dev/null || true; done
