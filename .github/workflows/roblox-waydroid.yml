@@ -66,8 +66,19 @@ jobs:
           sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" 2>&1 || true
           grep binder /proc/filesystems || { echo "binder did not load - cannot run Waydroid"; exit 1; }
           sudo mkdir -p /dev/binderfs
-          sudo mount -t binder binder /dev/binderfs 2>/dev/null || true
-          ls -l /dev/binder /dev/hwbinder /dev/vndbinder
+          sudo mount -t binder binder /dev/binderfs 2>&1 || true
+          # On 6.x/7.x azure kernels binder is exposed via binderfs, not as legacy
+          # /dev/binder nodes. Create symlinks so Waydroid/adb find them.
+          if [ -d /dev/binderfs ]; then
+            ls -la /dev/binderfs || true
+            for n in binder hwbinder vndbinder; do
+              if [ -e "/dev/binderfs/$n" ] && [ ! -e "/dev/$n" ]; then
+                sudo ln -s "/dev/binderfs/$n" "/dev/$n" || true
+              fi
+            done
+          fi
+          echo "--- binder devices ---"
+          ls -l /dev/binder /dev/hwbinder /dev/vndbinder /dev/binderfs 2>&1 || true
 
           sudo apt-get update -qq
           sudo apt-get install -y -qq curl ca-certificates wget gnupg weston adb nodejs npm git python3
