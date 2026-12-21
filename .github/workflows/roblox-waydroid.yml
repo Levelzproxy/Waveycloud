@@ -147,9 +147,6 @@ jobs:
             'ro.debuggable': '1',
             'ro.adb.tcp.port': '5555',
             'persist.adb.tcp.port': '5555',
-            'ro.hardware.gralloc': 'minigbm_gbm_mesa',
-            'ro.hardware.egl': 'mesa',
-            'ro.hardware.vulkan': 'mesa',
           })
           with open(p, 'w') as f:
             c.write(f)
@@ -383,6 +380,8 @@ jobs:
           sleep 6
           echo "=== logcat (roblox/crash) ==="
           adb -s "$SERIAL" logcat -d 2>/dev/null | grep -iE "roblox|FATAL|crash|AndroidRuntime" | tail -20 || true
+          echo "=== logcat (scrcpy/codec) ==="
+          adb -s "$SERIAL" logcat -d 2>/dev/null | grep -iE "scrcpy|MediaCodec|Surface|dequeue" | tail -30 || true
           adb -s "$SERIAL" shell pidof com.roblox.client && echo "Roblox running" || echo "Roblox not running"
           echo "--- launch activities ---"
           adb -s "$SERIAL" shell pm dump com.roblox.client 2>/dev/null | grep -i 'ActivitySplash\|ActivityNativeMain' | head -5 || true
@@ -495,8 +494,8 @@ jobs:
             echo ""
             echo "The link stops when this job ends or you cancel the run."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "=== ws-scrcpy log errors ==="
-          grep -iE "error|exception|encoder|codec|fail|black" /tmp/ws.log 2>/dev/null | tail -30 || true
+          echo "=== ws-scrcpy log (full) ==="
+          cat /tmp/ws.log 2>/dev/null | tail -60 || true
           echo "=== ws-scrcpy log tail ==="
           tail -n 40 /tmp/ws.log 2>/dev/null || true
           echo "=== keyd log tail ==="
