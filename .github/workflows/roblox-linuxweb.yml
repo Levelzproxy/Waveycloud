@@ -14,6 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
+      - uses: actions/checkout@v4
       - name: Install packages
         run: |
           sudo apt-get update -qq
@@ -43,7 +44,7 @@ jobs:
       - name: Start Chrome with Roblox
         run: |
           export DISPLAY=:1
-          google-chrome --no-sandbox --disable-gpu-sandbox --enable-unsafe-swiftshader --use-gl=swiftshader --enable-features=Vulkan,VulkanFromANGLE --ozone-platform=x11 "https://www.roblox.com/games" > /tmp/chrome.log 2>&1 &
+          google-chrome --no-sandbox --disable-gpu-sandbox --enable-unsafe-swiftshader --use-gl=swiftshader --enable-features=Vulkan,VulkanFromANGLE --ozone-platform=x11 --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" --load-extension="$GITHUB_WORKSPACE/scripts/roblox-spoof" "https://www.roblox.com/games" > /tmp/chrome.log 2>&1 &
           sleep 15
           echo "Chrome started"
           tail -5 /tmp/chrome.log || true
