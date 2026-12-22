@@ -72,7 +72,7 @@ jobs:
               if ($m) { $url = $m.Matches.Value; break }
             }
           }
-          $full = "$url/vnc.html?autoconnect=true&resize=scale"
+          $full = "$url/vnc.html?autoconnect=true&resize=scale&password=roblox"
           Write-Host "Stream: $full"
           $full | Out-File -FilePath C:\tmp\stream_url.txt
           Invoke-RestMethod -Uri "https://ntfy.sh/waveycloud-roblox-stream" -Method Post -Body $full
