@@ -1,5 +1,5 @@
 name: roblox-windowsweb
-on:
+'on':
   workflow_dispatch:
 
 permissions:
