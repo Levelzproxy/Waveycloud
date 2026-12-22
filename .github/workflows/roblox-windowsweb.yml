@@ -65,7 +65,7 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile C:\tmp\cloudflared.exe
-          Start-Process -FilePath C:\tmp\cloudflared.exe -ArgumentList "tunnel","--url","http://localhost:6080" -RedirectStandardOutput C:\tmp\cf.log -WindowStyle Hidden
+          Start-Process -FilePath cmd.exe -ArgumentList "/c C:\tmp\cloudflared.exe tunnel --url http://localhost:6080 > C:\tmp\cf.log 2>&1" -WindowStyle Hidden
           $url = ""
           for ($i=0; $i -lt 30; $i++) {
             Start-Sleep -Seconds 2
