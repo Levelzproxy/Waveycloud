@@ -1,0 +1,78 @@
+name: roblox-windowsweb
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roblox-windowsweb
+  cancel-in-progress: false
+
+jobs:
+  stream:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: Install Chrome
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\Google\Chrome\Application\chrome.exe")) {
+            $url = "https://dl.google.com/chrome/install/latest/chrome_installer.exe"
+            Invoke-WebRequest -Uri $url -OutFile C:\tmp\chrome_installer.exe
+            Start-Process -FilePath C:\tmp\chrome_installer.exe -ArgumentList "/silent /install" -Wait
+          }
+          Write-Host "chrome ready"
+
+      - name: Install TightVNC
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\TightVNC\tvnserver.exe")) {
+            $url = "https://www.tightvnc.com/download/2.8.81/tightvnc-2.8.81-gpl-setup-64bit.msi"
+            Invoke-WebRequest -Uri $url -OutFile C:\tmp\tightvnc.msi
+            Start-Process msiexec.exe -ArgumentList "/i C:\tmp\tightvnc.msi /quiet /norestart" -Wait
+          }
+          Write-Host "tightvnc ready"
+
+      - name: Start VNC server
+        shell: pwsh
+        run: |
+          & "C:\Program Files\TightVNC\tvnserver.exe" -install -silent
+          Start-Sleep -Seconds 3
+          & "C:\Program Files\TightVNC\tvnserver.exe" -start -silent
+          Start-Sleep -Seconds 3
+          Write-Host "vnc started"
+
+      - name: Setup noVNC
+        shell: pwsh
+        run: |
+          python -m pip install websockify 2>&1 | Select-Object -Last 2
+          if (-not (Test-Path "$env:USERPROFILE\noVNC")) {
+            git clone --depth 1 https://github.com/novnc/noVNC.git "$env:USERPROFILE\noVNC"
+          }
+          Write-Host "novnc ready"
+
+      - name: Start websockify
+        shell: pwsh
+        run: |
+          Start-Process -FilePath python -ArgumentList "-m","websockify","--web=$env:USERPROFILE\noVNC","6080","localhost:5900" -WindowStyle Hidden
+          Start-Sleep -Seconds 3
+          Write-Host "websockify started"
+
+      - name: Start tunnel and publish
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile C:\tmp\cloudflared.exe
+          Start-Process -FilePath C:\tmp\cloudflared.exe -ArgumentList "tunnel","--url","http://localhost:6080" -RedirectStandardOutput C:\tmp\cf.log -WindowStyle Hidden
+          Start-Sleep -Seconds 15
+          $url = (Select-String -Path C:\tmp\cf.log -Pattern "https://[a-z0-9-]+\.trycloudflare\.com" | Select-Object -First 1).Matches.Value
+          $full = "$url/vnc.html?autoconnect=true&resize=scale"
+          Write-Host "Stream: $full"
+          $full | Out-File -FilePath C:\tmp\stream_url.txt
+          Invoke-RestMethod -Uri "https://ntfy.sh/waveycloud-roblox-stream" -Method Post -Body $full
+
+      - name: Open Chrome with Roblox
+        shell: pwsh
+        run: |
+          Start-Process "C:\Program Files\Google\Chrome\Application\chrome.exe" -ArgumentList "https://www.roblox.com/games"
+          Start-Sleep -Seconds 9000
