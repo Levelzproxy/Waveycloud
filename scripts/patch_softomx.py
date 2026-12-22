@@ -76,7 +76,7 @@ def is_stackfail_target(tgt):
 # Case A: a conditional jump right before the assert block that jumps INTO the
 # assert block (mismatch -> abort). NOP it so execution falls through to the
 # good path (which computes nBufferSize and returns normally).
-for i in range(ci - 1, max(-1, ci - 80), -1):
+for i in range(ci - 1, max(-1, ci - 200), -1):
     a, raw, mn, op = insns[i]
     if mn == 'jmp' or not mn.startswith('j'):
         continue
@@ -89,7 +89,7 @@ for i in range(ci - 1, max(-1, ci - 80), -1):
         break
 if patch is None:
     # Case B: a conditional jump that jumps over the assert block to the good path.
-    for i in range(ci - 1, max(-1, ci - 80), -1):
+    for i in range(ci - 1, max(-1, ci - 200), -1):
         a, raw, mn, op = insns[i]
         if mn == 'jmp' or not mn.startswith('j'):
             continue
