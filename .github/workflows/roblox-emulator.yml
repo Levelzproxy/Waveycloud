@@ -1,0 +1,115 @@
+name: roblox-emulator
+on:
+  workflow_dispatch:
+    inputs:
+      resolution:
+        description: "Screen size, e.g. 1080x1920"
+        required: false
+        default: "1080x1920"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roblox-emulator
+  cancel-in-progress: false
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Prepare resolution script
+        run: |
+          cat > "$GITHUB_WORKSPACE/set-resolution.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -e
+          cfg="$HOME/.android/avd/stream.avd/config.ini"
+          if [ ! -f "$cfg" ]; then
+            echo "config.ini not found: $cfg" >&2
+            exit 0
+          fi
+          RES="${RES_INPUT:-1080x1920}"
+          W="${RES%x*}"; H="${RES#*x}"
+          case "$W$H" in ''|*[!0-9]*) W=1080; H=1920 ;; esac
+          echo "Setting AVD resolution to ${W}x${H}"
+          sed -i 's/^hw\.lcd\.width=.*/hw.lcd.width='"$W"'/' "$cfg" || true
+          sed -i 's/^hw\.lcd\.height=.*/hw.lcd.height='"$H"'/' "$cfg" || true
+          sed -i 's/^hw\.lcd\.density=.*/hw.lcd.density=420/' "$cfg" || true
+          grep -q '^hw\.lcd\.width=' "$cfg" || echo "hw.lcd.width=$W" >> "$cfg"
+          grep -q '^hw\.lcd\.height=' "$cfg" || echo "hw.lcd.height=$H" >> "$cfg"
+          grep -q '^hw\.lcd\.density=' "$cfg" || echo "hw.lcd.density=420" >> "$cfg"
+          EOF
+          chmod +x "$GITHUB_WORKSPACE/set-resolution.sh"
+
+      - name: Get ws-scrcpy
+        run: |
+          git clone --depth 1 https://github.com/NetrisTV/ws-scrcpy.git "$HOME/ws-scrcpy"
+          cd "$HOME/ws-scrcpy" && npm install
+
+      - name: Emulator and stream
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          avd-name: stream
+          pre-emulator-launch-script: ${{ github.workspace }}/set-resolution.sh
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: |
+            set -e
+            RES_INPUT="${{ github.event.inputs.resolution }}"
+            RES="${RES_INPUT:-1080x1920}"
+            W="${RES%x*}"; H="${RES#*x}"
+            case "$W$H" in ''|*[!0-9]*) W=1080; H=1920 ;; esac
+            echo "W=$W H=$H"
+
+            # Install Roblox
+            echo "=== downloading Roblox ==="
+            mkdir -p /tmp/rbx
+            TAG=$(curl -s https://api.github.com/repos/Roblox-DeployHistory-Updates/android-runner/releases/latest | python3 -c 'import sys,json; print(json.load(sys.stdin)["tag_name"])')
+            echo "Roblox build: $TAG"
+            BASE="https://github.com/Roblox-DeployHistory-Updates/android-runner/releases/download/$TAG"
+            curl -fL --retry 3 -o /tmp/rbx/base.apk "$BASE/com.roblox.client-$TAG.apk"
+            curl -fL --retry 3 -o /tmp/rbx/x64.apk "$BASE/com.roblox.client-config.x86_64-$TAG.apk"
+            adb install-multiple -r -g /tmp/rbx/base.apk /tmp/rbx/x64.apk
+            echo "=== installed ==="
+            adb shell pm path com.roblox.client | tr -d '\r'
+
+            # Launch Roblox
+            adb shell am start -a android.intent.action.VIEW -d "roblox://" com.roblox.client/com.roblox.client.ActivityProtocolLaunch 2>&1 || true
+            sleep 5
+            adb shell pidof com.roblox.client && echo "Roblox running" || echo "Roblox not running"
+
+            # Start ws-scrcpy
+            (cd "$HOME/ws-scrcpy" && nohup npm start > /tmp/ws.log 2>&1 &)
+            sleep 25
+            echo "=== ws-scrcpy log tail ==="
+            tail -20 /tmp/ws.log || true
+
+            # Start cloudflared tunnel
+            curl -sL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+            chmod +x /tmp/cloudflared
+            nohup /tmp/cloudflared tunnel --url http://localhost:8000 > /tmp/cf.log 2>&1 &
+            sleep 20
+            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf.log | tail -1)
+            echo "Stream: $URL"
+            echo "$URL" > /tmp/stream_url.txt
+
+            # Publish to ntfy
+            curl -s -d "$URL" "https://ntfy.sh/waveycloud-roblox-stream" || true
+
+            # Keep alive
+            echo "=== waiting ==="
+            sleep 9000
