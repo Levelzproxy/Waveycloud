@@ -1,0 +1,113 @@
+name: wisp-relay
+
+# Runs a Wisp relay server on a GitHub runner and exposes it through a Cloudflare tunnel.
+# Paste the printed wss:// URL into the WebBlox website: Settings -> Wisp server.
+# With the relay close to Roblox, the site's Password sign-in can work without a cookie.
+# Cancel this run to stop the relay.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wisp-relay
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Install Wisp server and cloudflared
+        run: |
+          python3 -m pip install --quiet wisp-python
+          curl -sL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared
+          /tmp/cloudflared --version
+
+      - name: Start Wisp server
+        run: |
+          nohup python3 -c 'from wisp.server import cli, net; net.reuse_port_supported = lambda: False; cli.main()' --host 127.0.0.1 --port 6001 --dns-order ipv4first > /tmp/wisp.log 2>&1 &
+          sleep 3
+          cat /tmp/wisp.log
+          code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' http://127.0.0.1:6001/ || true)
+          echo "wisp local check: $code"
+
+      - name: Start tunnel and publish
+        run: |
+          nohup /tmp/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:6001 > /tmp/cf-0.log 2>&1 &
+          URL=""
+          for i in $(seq 1 40); do
+            sleep 2
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf-0.log | head -n1 || true)
+            [ -n "$URL" ] && break
+          done
+          if [ -z "$URL" ]; then
+            echo "No tunnel URL from cloudflared:"
+            tail -n 30 /tmp/cf-0.log
+            exit 1
+          fi
+          WSS="wss://${URL#https://}/"
+          echo "Wisp URL: $WSS"
+          echo "$WSS" > /tmp/wisp_url.txt
+          {
+            echo "## WebBlox relay is ready"
+            echo "Wisp server URL: $WSS"
+            echo "Paste it into the website: Settings -> Wisp server, then sign in with Password."
+          } >> "$GITHUB_STEP_SUMMARY"
+          curl -s -m 15 -d "$WSS" https://ntfy.sh/waveycloud-wisp > /dev/null || true
+
+      - name: Keep relay alive
+        run: |
+          n=0
+          fails=0
+          while true; do
+            sleep 60
+            n=$((n+1))
+            if ! pgrep -f 'from wisp.server import cli' > /dev/null; then
+              echo "Wisp server stopped; exiting."
+              exit 1
+            fi
+            WSS=$(cat /tmp/wisp_url.txt)
+            URL="https://${WSS#wss://}"
+            code=$(curl -s -o /dev/null -w '%{http_code}' -m 15 --http1.1 "$URL/" || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              fails=0
+            else
+              fails=$((fails+1))
+            fi
+            if [ "$fails" -ge 2 ]; then
+              echo "Tunnel is down; restarting at $(date -u)"
+              pkill -f cloudflared || true
+              sleep 2
+              LOG="/tmp/cf-${n}.log"
+              nohup /tmp/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:6001 > "$LOG" 2>&1 &
+              NEW=""
+              for i in $(seq 1 40); do
+                sleep 2
+                CAND=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG" | head -n1 || true)
+                if [ -n "$CAND" ] && [ "$CAND" != "$URL" ]; then
+                  code2=$(curl -s -o /dev/null -w '%{http_code}' -m 15 --http1.1 "$CAND/" || true)
+                  if [ -n "$code2" ] && [ "$code2" != "000" ]; then
+                    NEW="$CAND"
+                    break
+                  fi
+                fi
+              done
+              if [ -n "$NEW" ]; then
+                WSS="wss://${NEW#https://}/"
+                echo "$WSS" > /tmp/wisp_url.txt
+                fails=0
+                echo "New Wisp URL: $WSS"
+                echo "Wisp URL changed - open Settings -> Wisp server and paste: $WSS" >> "$GITHUB_STEP_SUMMARY"
+                curl -s -m 15 -d "$WSS" https://ntfy.sh/waveycloud-wisp > /dev/null || true
+              else
+                echo "Tunnel restart failed; will retry."
+              fi
+            fi
+            if [ $((n % 10)) -eq 0 ]; then
+              echo "[$n min] relay alive"
+            fi
+          done
