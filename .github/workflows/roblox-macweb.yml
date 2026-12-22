@@ -38,10 +38,11 @@ jobs:
 
       - name: Open Roblox Web Play in Chrome
         run: |
-          # launch Chrome with Roblox Web Play URL
-          open -a "Google Chrome" "https://www.roblox.com/games" 2>&1 || true
-          sleep 10
+          # launch Chrome in background
+          nohup /Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome "https://www.roblox.com/games" > /tmp/chrome.log 2>&1 &
+          sleep 15
           echo "Chrome launched"
+          cat /tmp/chrome.log | tail -5 || true
 
       - name: Start noVNC and tunnel
         run: |
