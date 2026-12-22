@@ -1,0 +1,65 @@
+name: Deploy WebBlox
+
+# Builds the WebBlox static site (webblox-site/) and publishes it with GitHub Pages.
+# Roblox's engine files are downloaded from Roblox's CDN during the build, not stored in git.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'webblox-site/**'
+      - '.github/workflows/webblox-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webblox-site/package-lock.json
+
+      - name: Install and test
+        working-directory: webblox-site
+        run: |
+          npm ci
+          npm test
+
+      - name: Cache engine downloads
+        uses: actions/cache@v4
+        with:
+          path: webblox-site/.cache/engine
+          key: engine-${{ hashFiles('webblox-site/engine/pin.json') }}
+
+      - name: Build
+        working-directory: webblox-site
+        run: node scripts/build.mjs --engine local
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: webblox-site/_site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
