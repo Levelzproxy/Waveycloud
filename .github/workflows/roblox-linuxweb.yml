@@ -50,10 +50,15 @@ jobs:
 
       - name: Start tunnel and publish
         run: |
-          # use serveo with fixed subdomain
-          nohup ssh -o StrictHostKeyChecking=no -R waveycloud:80:localhost:6080 serveo.net > /tmp/serveo.log 2>&1 &
-          sleep 10
-          URL="https://waveycloud.serveo.net"
+          # download cloudflared
+          curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          nohup /tmp/cloudflared tunnel --url http://localhost:6080 > /tmp/cf.log 2>&1 &
+          for i in $(seq 1 30); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
           FULL="$URL/vnc.html?autoconnect=true&resize=scale"
           echo "Stream: $FULL"
           echo "$FULL" > /tmp/stream_url.txt
