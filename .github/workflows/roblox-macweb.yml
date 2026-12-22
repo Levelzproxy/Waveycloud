@@ -49,19 +49,15 @@ jobs:
           # start websockify
           python3 -m websockify --web="$HOME/noVNC" 6080 localhost:5900 > /tmp/ws.log 2>&1 &
           sleep 5
-          # start cloudflared
-          ARCH=$(uname -m)
-          if [ "$ARCH" = "arm64" ]; then CF=cloudflared-macos-arm64; else CF=cloudflared-macos-amd64; fi
-          curl -sL -o /tmp/cloudflared "https://github.com/cloudflare/cloudflared/releases/latest/download/$CF"
-          chmod +x /tmp/cloudflared
-          nohup /tmp/cloudflared tunnel --url http://localhost:6080 > /tmp/cf.log 2>&1 &
+          # start localtunnel
+          nohup npx -y localtunnel --port 6080 > /tmp/lt.log 2>&1 &
           for i in $(seq 1 30); do
-            URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | tail -1)
+            URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.loca\.lt' /tmp/lt.log | tail -1)
             [ -n "$URL" ] && break
             sleep 2
           done
-          echo "CF log tail:"
-          tail -5 /tmp/cf.log
+          echo "LT log tail:"
+          tail -5 /tmp/lt.log
           FULL="$URL/vnc.html?autoconnect=true&resize=scale"
           echo "Stream: $FULL"
           echo "$FULL" > /tmp/stream_url.txt
