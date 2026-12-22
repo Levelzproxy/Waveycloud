@@ -79,13 +79,15 @@ jobs:
           "## noVNC Remote Desktop is ready!" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           "Access URL: $full" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           "Password: roblox" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          "In Chrome: sign in to Roblox, open a game page, click Play in browser." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
-      - name: Open Chrome with Roblox
+      - name: Open Chrome with Roblox Web Play
         shell: pwsh
         run: |
           Stop-Process -Name chrome -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 2
-          Start-Process "C:\Program Files\Google\Chrome\Application\chrome.exe" -ArgumentList "--no-first-run --no-default-browser-check --disable-sync --guest --start-maximized https://www.roblox.com/games"
+          $args = "--user-data-dir=C:\tmp\chrome-profile --no-first-run --no-default-browser-check --start-maximized --enable-unsafe-webgpu --ignore-gpu-blocklist --enable-unsafe-swiftshader --use-webgpu-adapter=swiftshader https://www.roblox.com/login"
+          Start-Process "C:\Program Files\Google\Chrome\Application\chrome.exe" -ArgumentList $args
           Start-Sleep -Seconds 8
           Write-Host "chrome opened"
 
