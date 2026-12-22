@@ -14,16 +14,20 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 360
     steps:
-      - name: Install Chrome
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Chrome for Testing
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path C:\tmp | Out-Null
-          if (-not (Test-Path "C:\Program Files\Google\Chrome\Application\chrome.exe")) {
-            $url = "https://dl.google.com/chrome/install/latest/chrome_installer.exe"
-            Invoke-WebRequest -Uri $url -OutFile C:\tmp\chrome_installer.exe
-            Start-Process -FilePath C:\tmp\chrome_installer.exe -ArgumentList "/silent /install" -Wait
-          }
-          Write-Host "chrome ready"
+          $json = Invoke-RestMethod "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
+          $url = ($json.channels.Stable.downloads.chrome | Where-Object { $_.platform -eq "win64" } | Select-Object -First 1).url
+          Invoke-WebRequest -Uri $url -OutFile C:\tmp\cft.zip
+          Expand-Archive -Path C:\tmp\cft.zip -DestinationPath C:\tmp\cft -Force
+          $chrome = (Get-ChildItem C:\tmp\cft -Recurse -Filter chrome.exe | Select-Object -First 1).FullName
+          $chrome | Out-File -FilePath C:\tmp\chrome_path.txt -Encoding ascii
+          Write-Host "chrome ready: $chrome"
 
       - name: Install TightVNC
         shell: pwsh
@@ -79,15 +83,17 @@ jobs:
           "## noVNC Remote Desktop is ready!" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           "Access URL: $full" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           "Password: roblox" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          "In Chrome: sign in to Roblox, open a game page, click Play in browser." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          "In Chrome: sign in to Roblox, open a game page, click Play in browser (unlocked)." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Open Chrome with Roblox Web Play
         shell: pwsh
         run: |
           Stop-Process -Name chrome -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 2
-          $args = "--user-data-dir=C:\tmp\chrome-profile --no-first-run --no-default-browser-check --start-maximized --enable-unsafe-webgpu --ignore-gpu-blocklist --enable-unsafe-swiftshader --use-webgpu-adapter=swiftshader https://www.roblox.com/login"
-          Start-Process "C:\Program Files\Google\Chrome\Application\chrome.exe" -ArgumentList $args
+          $chrome = (Get-Content C:\tmp\chrome_path.txt -Raw).Trim()
+          $ext = "$env:GITHUB_WORKSPACE\webplay-ext"
+          $args = "--user-data-dir=C:\tmp\chrome-profile --no-first-run --no-default-browser-check --start-maximized --disable-extensions-except=$ext --load-extension=$ext --enable-unsafe-swiftshader --ignore-gpu-blocklist --enable-unsafe-webgpu --use-webgpu-adapter=swiftshader https://www.roblox.com/login"
+          Start-Process $chrome -ArgumentList $args
           Start-Sleep -Seconds 8
           Write-Host "chrome opened"
 
