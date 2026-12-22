@@ -60,10 +60,10 @@ jobs:
       - name: Emulator and stream
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: 35
           target: google_apis_playstore
           arch: x86_64
-          profile: pixel_7
+          profile: pixel_9
           avd-name: stream
           pre-emulator-launch-script: ${{ github.workspace }}/set-resolution.sh
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none
