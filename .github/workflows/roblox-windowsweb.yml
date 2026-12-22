@@ -17,6 +17,7 @@ jobs:
       - name: Install Chrome
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path C:\tmp | Out-Null
           if (-not (Test-Path "C:\Program Files\Google\Chrome\Application\chrome.exe")) {
             $url = "https://dl.google.com/chrome/install/latest/chrome_installer.exe"
             Invoke-WebRequest -Uri $url -OutFile C:\tmp\chrome_installer.exe
@@ -27,10 +28,11 @@ jobs:
       - name: Install TightVNC
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path C:\tmp | Out-Null
           if (-not (Test-Path "C:\Program Files\TightVNC\tvnserver.exe")) {
             $url = "https://www.tightvnc.com/download/2.8.81/tightvnc-2.8.81-gpl-setup-64bit.msi"
             Invoke-WebRequest -Uri $url -OutFile C:\tmp\tightvnc.msi
-            Start-Process msiexec.exe -ArgumentList "/i C:\tmp\tightvnc.msi /quiet /norestart" -Wait
+            Start-Process msiexec.exe -ArgumentList "/i C:\tmp\tightvnc.msi /quiet /norestart SET_USEVNCAUTH=1 VALUE_OF_USEVNCAUTH=1 SET_PASSWORD=1 VALUE_OF_PASSWORD=roblox" -Wait
           }
           Write-Host "tightvnc ready"
 
