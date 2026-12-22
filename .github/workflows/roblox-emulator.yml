@@ -49,6 +49,13 @@ jobs:
           grep -q '^hw\.lcd\.width=' "$cfg" || echo "hw.lcd.width=$W" >> "$cfg"
           grep -q '^hw\.lcd\.height=' "$cfg" || echo "hw.lcd.height=$H" >> "$cfg"
           grep -q '^hw\.lcd\.density=' "$cfg" || echo "hw.lcd.density=420" >> "$cfg"
+          # Spoof device identity to a recent Samsung flagship
+          sed -i 's/^hw\.device\.name=.*/hw.device.name=SM-S928B/' "$cfg" || true
+          sed -i 's/^hw\.device\.manufacturer=.*/hw.device.manufacturer=samsung/' "$cfg" || true
+          sed -i 's/^hw\.device\.brand=.*/hw.device.brand=samsung/' "$cfg" || true
+          grep -q '^hw\.device\.name=' "$cfg" || echo 'hw.device.name=SM-S928B' >> "$cfg"
+          grep -q '^hw\.device\.manufacturer=' "$cfg" || echo 'hw.device.manufacturer=samsung' >> "$cfg"
+          grep -q '^hw\.device\.brand=' "$cfg" || echo 'hw.device.brand=samsung' >> "$cfg"
           EOF
           chmod +x "$GITHUB_WORKSPACE/set-resolution.sh"
 
