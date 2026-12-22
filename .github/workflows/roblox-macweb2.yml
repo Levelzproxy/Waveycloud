@@ -1,0 +1,63 @@
+name: roblox-macweb2
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roblox-macweb2
+  cancel-in-progress: false
+
+jobs:
+  stream:
+    runs-on: macos-latest
+    timeout-minutes: 360
+    steps:
+      - name: Install Chrome
+        run: |
+          if [ ! -d "/Applications/Google Chrome.app" ]; then
+            curl -sL -o /tmp/chrome.dmg "https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg"
+            hdiutil attach /tmp/chrome.dmg -nobrowse -quiet
+            cp -R "/Volumes/Google Chrome/Google Chrome.app" /Applications/
+            hdiutil detach "/Volumes/Google Chrome" -quiet
+          fi
+          echo "chrome ready"
+
+      - name: Enable VNC
+        run: |
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -activate -configure -access -on -users runner -privs -all -restart -agent -menu
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw roblox
+          echo "vnc enabled"
+
+      - name: Setup noVNC
+        run: |
+          python3 -m pip install --user websockify 2>&1 | tail -2
+          if [ ! -d "$HOME/noVNC" ]; then git clone --depth 1 https://github.com/novnc/noVNC.git "$HOME/noVNC"; fi
+          echo "novnc ready"
+
+      - name: Start websockify
+        run: |
+          nohup python3 -m websockify --web="$HOME/noVNC" 6080 localhost:5900 > /tmp/ws.log 2>&1 &
+          sleep 3
+          echo "websockify started"
+
+      - name: Start tunnel and publish
+        run: |
+          curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64 -o /tmp/cloudflared 2>/dev/null || curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64 -o /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          nohup /tmp/cloudflared tunnel --url http://localhost:6080 > /tmp/cf.log 2>&1 &
+          for i in $(seq 1 30); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\\.trycloudflare\\.com' /tmp/cf.log | head -1)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          FULL="$URL/vnc.html?autoconnect=true&resize=scale&password=roblox"
+          echo "Stream: $FULL"
+          echo "$FULL" > /tmp/stream_url.txt
+          curl -s -d "$FULL" "https://ntfy.sh/waveycloud-roblox-stream" || true
+
+      - name: Open Chrome with Roblox
+        run: |
+          open -a "Google Chrome" "https://www.roblox.com/games" || true
+          sleep 9000
