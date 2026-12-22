@@ -45,31 +45,6 @@ jobs:
           }
           Write-Host "novnc ready"
 
-      - name: Set display resolution
-        shell: pwsh
-        run: |
-          $code = @'
-using System;
-using System.Runtime.InteropServices;
-public class Display {
-  [DllImport("user32.dll")] public static extern int ChangeDisplaySettings(ref DEVMODE devMode, int flags);
-  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Ansi)] public struct DEVMODE {
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmDeviceName;
-    public short dmSpecVersion; public short dmDriverVersion; public short dmSize; public short dmDriverExtra;
-    public int dmFields; public int dmPositionX; public int dmPositionY; public int dmDisplayOrientation; public int dmDisplayFixedOutput;
-    public short dmColor; public short dmDuplex; public short dmYResolution; public short dmTTOption; public short dmCollate;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmFormName;
-    public short dmLogPixels; public int dmBitsPerPel; public int dmPelsWidth; public int dmPelsHeight; public int dmDisplayFlags; public int dmDisplayFrequency;
-    public int dmICMMethod; public int dmICMIntent; public int dmMediaType; public int dmDitherType; public int dmReserved1; public int dmReserved2; public int dmPanningWidth; public int dmPanningHeight;
-  }
-  public static void Set(int w,int h) {
-    DEVMODE dm = new DEVMODE(); dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)); dm.dmPelsWidth = w; dm.dmPelsHeight = h; dm.dmBitsPerPel = 32; dm.dmFields = 0x40000 | 0x80000 | 0x100000;
-    ChangeDisplaySettings(ref dm, 0);
-  }
-}
-'@
-          try { Add-Type -TypeDefinition $code -ErrorAction Stop; [Display]::Set(1920,1080); Write-Host "resolution set" } catch { Write-Host "resolution change skipped: $_" }
-
       - name: Start VNC server
         shell: pwsh
         run: |
