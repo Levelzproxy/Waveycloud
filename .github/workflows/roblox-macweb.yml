@@ -49,15 +49,12 @@ jobs:
           # start websockify
           python3 -m websockify --web="$HOME/noVNC" 6080 localhost:5900 > /tmp/ws.log 2>&1 &
           sleep 5
-          # start serveo tunnel
-          nohup ssh -o StrictHostKeyChecking=no -R 80:localhost:6080 serveo.net > /tmp/serveo.log 2>&1 &
-          for i in $(seq 1 30); do
-            URL=$(grep -oE 'https://[^ ]+serveo\.net' /tmp/serveo.log | grep -v console | tail -1)
-            [ -n "$URL" ] && break
-            sleep 2
-          done
+          # start serveo tunnel with fixed subdomain
+          nohup ssh -o StrictHostKeyChecking=no -R waveycloud:80:localhost:6080 serveo.net > /tmp/serveo.log 2>&1 &
+          sleep 10
           echo "Serveo log tail:"
           tail -5 /tmp/serveo.log
+          URL="https://waveycloud.serveo.net"
           FULL="$URL/vnc.html?autoconnect=true&resize=scale"
           echo "Stream: $FULL"
           echo "$FULL" > /tmp/stream_url.txt
