@@ -66,8 +66,14 @@ jobs:
         run: |
           Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile C:\tmp\cloudflared.exe
           Start-Process -FilePath C:\tmp\cloudflared.exe -ArgumentList "tunnel","--url","http://localhost:6080" -RedirectStandardOutput C:\tmp\cf.log -WindowStyle Hidden
-          Start-Sleep -Seconds 15
-          $url = (Select-String -Path C:\tmp\cf.log -Pattern "https://[a-z0-9-]+\.trycloudflare\.com" | Select-Object -First 1).Matches.Value
+          $url = ""
+          for ($i=0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 2
+            if (Test-Path C:\tmp\cf.log) {
+              $m = Select-String -Path C:\tmp\cf.log -Pattern "https://[a-z0-9-]+\.trycloudflare\.com" | Select-Object -First 1
+              if ($m) { $url = $m.Matches.Value; break }
+            }
+          }
           $full = "$url/vnc.html?autoconnect=true&resize=scale"
           Write-Host "Stream: $full"
           $full | Out-File -FilePath C:\tmp\stream_url.txt
