@@ -52,7 +52,7 @@ jobs:
           # start serveo tunnel
           nohup ssh -o StrictHostKeyChecking=no -R 80:localhost:6080 serveo.net > /tmp/serveo.log 2>&1 &
           for i in $(seq 1 30); do
-            URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.serveo\.net' /tmp/serveo.log | tail -1)
+            URL=$(grep -oE 'https://[^ ]+serveo\.net' /tmp/serveo.log | grep -v console | tail -1)
             [ -n "$URL" ] && break
             sleep 2
           done
