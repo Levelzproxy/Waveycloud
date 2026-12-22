@@ -382,6 +382,7 @@ async function refreshAccount() {
 		.then((net) => userHeadshot(net, user.id))
 		.then((url) => setImage(img, url))
 		.catch(() => {});
+	return user;
 }
 
 $("signout").onclick = async () => {
@@ -425,8 +426,39 @@ function selectTab(name) {
 		tab.tabIndex = t === name ? 0 : -1;
 		$(`panel-${t}`).hidden = t !== name;
 	}
+	$("signin-dialog").classList.toggle("sheet-wide", name === "browser");
 	if (name === "quick") quick.start();
 	else quick.stop();
+	if (name === "browser") startEmbeddedSignIn();
+}
+
+// Roblox's own sign-in page, shown inside this site's sign-in window. Its cookie jar hands the
+// session over through the service worker, so poll until the account appears, then close.
+let embedPoll = null;
+let embedChecking = false;
+function startEmbeddedSignIn() {
+	const frame = $("signin-browser");
+	if (!frame) return;
+	const want = "browser.html?embed=1";
+	if (frame.getAttribute("src") !== want) frame.src = want;
+	if (embedPoll) return;
+	embedPoll = setInterval(async () => {
+		if (embedChecking || !$("signin-dialog").open) return;
+		if ($("tab-browser").getAttribute("aria-selected") !== "true") return;
+		embedChecking = true;
+		try {
+			netPromise = null;
+			const u = await refreshAccount();
+			if (u && $("signin-dialog").open) {
+				clearInterval(embedPoll);
+				embedPoll = null;
+				signedIn(u);
+			}
+		} catch {
+			/* keep waiting */
+		}
+		embedChecking = false;
+	}, 3000);
 }
 for (const t of TABS) $(`tab-${t}`).onclick = () => selectTab(t);
 document.querySelector(".tabs").addEventListener("keydown", (e) => {
@@ -440,8 +472,7 @@ document.querySelector(".tabs").addEventListener("keydown", (e) => {
 function openSignIn() {
 	$("cookie-status").textContent = "";
 	$("signin-dialog").showModal();
-	selectTab("cookie");
-	$("cookie-input").focus();
+	selectTab("browser");
 }
 document.addEventListener("click", (e) => {
 	if (e.target instanceof Element && e.target.closest("[data-signin]")) {
@@ -453,6 +484,13 @@ $("signin-dialog").addEventListener("close", () => {
 	quick.stop();
 	password.giveUp();
 	$("cookie-note").hidden = true;
+	if (embedPoll) {
+		clearInterval(embedPoll);
+		embedPoll = null;
+	}
+	const frame = $("signin-browser");
+	if (frame) frame.src = "about:blank";
+	$("signin-dialog").classList.remove("sheet-wide");
 });
 
 // Username and password: sent from this browser to Roblox's login API. When Roblox asks for a
@@ -590,13 +628,9 @@ $("password-form").addEventListener("submit", async (e) => {
 		password.reset();
 		if (err.cancelled) password.status("");
 		else password.status(err.userFacing || err.status ? err.message : connectionHint(err), "error");
-		// Roblox's CAPTCHA can't be shown here. Quick sign-in avoids it but is often refused
-		// through a Wisp server, so send people to the cookie option, which always works.
-		if (err.captcha) {
-			$("cookie-note").hidden = false;
-			selectTab("cookie");
-			$("cookie-input").focus();
-		}
+		// Roblox's human check can't run in this small form, so show Roblox's own sign-in page
+		// inside this window (the "Sign in here" tab), where the check works.
+		if (err.captcha) selectTab("browser");
 	} finally {
 		$("pw-submit").disabled = false;
 	}
@@ -776,9 +810,10 @@ $("settings-form").addEventListener("submit", (e) => {
 });
 
 // The sign-in browser may change the session in another tab.
-new BroadcastChannel("__scramjet_controller_channel").onmessage = () => {
+new BroadcastChannel("__scramjet_controller_channel").onmessage = async () => {
 	netPromise = null;
-	refreshAccount();
+	const u = await refreshAccount();
+	if (u && $("signin-dialog").open) signedIn(u);
 };
 
 $("edit-avatar").onclick = () => {

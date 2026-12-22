@@ -15,6 +15,8 @@ const BASE = new URL("./", location.href);
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const settings = loadSettings();
+// Embedded inside the main site's sign-in window: hide the browser bar and banners.
+if (params.has("embed")) document.body.classList.add("embed");
 
 let clientPromise = null;
 const getClient = () => (clientPromise ||= createEpoxyClient(settings.wispUrl));
