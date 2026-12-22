@@ -52,6 +52,17 @@ patch = None
 addr_idx = {a: i for i, (a, raw, mn, op) in enumerate(insns)}
 
 
+def is_log_assert_entry(tgt):
+    """True if the first call after tgt is __android_log_assert (not abort)."""
+    idx = addr_idx.get(tgt)
+    if idx is None:
+        return False
+    for k in range(idx, min(len(insns), idx + 16)):
+        if insns[k][2] == 'call':
+            return '__android_log_assert' in insns[k][3]
+    return False
+
+
 def is_stackfail_target(tgt):
     idx = addr_idx.get(tgt)
     if idx is None:
@@ -73,7 +84,7 @@ for i in range(ci - 1, max(-1, ci - 80), -1):
     if not m2:
         continue
     tgt = int(m2.group(1), 16)
-    if a < tgt <= ca and ca - tgt <= 64 and not is_stackfail_target(tgt):
+    if a < tgt <= ca and ca - tgt <= 64 and not is_stackfail_target(tgt) and is_log_assert_entry(tgt):
         patch = ('nop', i, tgt)
         break
 if patch is None:
