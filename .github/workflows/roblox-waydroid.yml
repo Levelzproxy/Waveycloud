@@ -607,6 +607,7 @@ jobs:
           echo "=== resolve launcher ==="
           adb -s "$SERIAL" shell cmd package resolve-activity -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.roblox.client 2>&1 | head -20 || true
           echo "READY: $STREAM"
+          curl -fsS -X POST -d "$STREAM" "https://ntfy.sh/waveycloud-roblox-stream" >/dev/null 2>&1 || true
           echo "=== stream probe (headless WebSocket client, like the browser) ==="
           cat > /tmp/probe.js <<'JS'
           const WebSocket = require('/tmp/ws-scrcpy/node_modules/ws');
