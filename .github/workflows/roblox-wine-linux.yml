@@ -77,10 +77,8 @@ jobs:
           export DISPLAY=:99
           export WINEPREFIX=/home/runner/.wine
           export WINEDEBUG=-all
-          # Install common dependencies Roblox needs.
-          winetricks -q vcrun2019 corefonts 2>/dev/null || true
-          # Run the installer (may need a few minutes).
-          wine /tmp/RobloxPlayerInstaller.exe /S 2>&1 | tail -20 || true
+          # Run the installer under the virtual display (GUI mode; /S is unreliable under Wine).
+          timeout 300 wine /tmp/RobloxPlayerInstaller.exe 2>&1 | tail -20 || true
           echo "Install step done. Looking for RobloxPlayer.exe..."
           find /home/runner/.wine -name "RobloxPlayer*.exe" 2>/dev/null | head
 
