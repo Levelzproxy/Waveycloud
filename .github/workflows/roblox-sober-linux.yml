@@ -1,0 +1,140 @@
+name: roblox-sober-linux
+
+# Play Roblox in a browser tab using Sober on a GitHub Linux runner.
+# This is a NEW approach (never tried before in this repo): Sober is an
+# unofficial runtime for Roblox's Android client on Linux. It is NOT Wine,
+# NOT an Android emulator, NOT KVM, NOT Cuttlefish, NOT Chrome Web Play.
+# Sober runs under a virtual display on the runner, streamed to the browser
+# through Xvfb + x11vnc + noVNC + Cloudflare tunnel.
+#
+# Note: GitHub runners have no GPU. Sober uses software rendering here, so
+# expect lower frame rates. Roblox sign-in may also show a "verifying you
+# are not a bot" check that sometimes does not load under Sober.
+#
+# How to use:
+#   1. Keep the repo public for free runner minutes.
+#   2. Actions -> roblox-sober-linux -> Run workflow.
+#   3. Open the URL printed in the log (also sent to ntfy topic waveycloud-sober).
+#   4. On first run Sober asks to install Roblox; leave "Automatic" selected and click Install.
+#   5. Sign in to Roblox in the streamed window, then launch a game.
+#   6. Cancel the run to end the session.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sober-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      DISPLAY: ":99"
+    steps:
+      - name: Install Flatpak, Mesa (software GL) and desktop tools
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            flatpak \
+            xvfb x11vnc \
+            dbus-x11 dbus-user-session \
+            mesa-utils libgl1-mesa-dri mesa-vulkan-drivers libvulkan1 \
+            xdg-desktop-portal xdg-desktop-portal-gtk \
+            python3 python3-pip git curl \
+            xdotool
+          flatpak --version
+          # Force software rendering (no GPU on GitHub runners).
+          echo "LIBGL_ALWAYS_SOFTWARE=1" >> "$GITHUB_ENV"
+          echo "GALLIUM_DRIVER=llvmpipe" >> "$GITHUB_ENV"
+          echo "MESA_GL_VERSION_OVERRIDE=4.5" >> "$GITHUB_ENV"
+          echo "MESA_GLES_VERSION_OVERRIDE=3.2" >> "$GITHUB_ENV"
+
+      - name: Add Flathub remote
+        run: |
+          set -e
+          sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak remotes
+
+      - name: Install noVNC, websockify, cloudflared
+        run: |
+          set -e
+          python3 -m pip install --quiet websockify
+          if [ ! -d /tmp/noVNC ]; then
+            git clone --depth 1 https://github.com/novnc/noVNC.git /tmp/noVNC
+          fi
+          if ! command -v cloudflared >/dev/null 2>&1; then
+            curl -L -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+            sudo dpkg -i /tmp/cloudflared.deb
+          fi
+          command -v cloudflared
+
+      - name: Install Sober (Flatpak) from Flathub
+        run: |
+          set -e
+          sudo flatpak install -y flathub org.vinegarhq.Sober
+          flatpak list | grep -i sober
+
+      - name: Start virtual display and VNC
+        run: |
+          set -e
+          Xvfb :99 -screen 0 1280x720x24 &
+          echo "Xvfb started"
+          sleep 2
+          x11vnc -display :99 -nopw -listen 0.0.0.0 -rfbport 5900 -forever -shared -bg -q
+          sleep 2
+          echo "x11vnc started"
+
+      - name: Start noVNC bridge and Cloudflare tunnel
+        run: |
+          set -e
+          export DISPLAY=:99
+          nohup python3 -m websockify --web /tmp/noVNC 6080 localhost:5900 > /tmp/websockify.log 2>&1 &
+          sleep 3
+          cat /tmp/websockify.log
+          nohup cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+          URL=""
+          for i in $(seq 1 60); do
+            URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          echo "=================================================="
+          echo "OPEN THIS URL IN YOUR BROWSER:"
+          echo "$URL/vnc.html?autoconnect=1&resize=scale"
+          echo "=================================================="
+          curl -s -d "$URL/vnc.html?autoconnect=1&resize=scale" "https://ntfy.sh/waveycloud-sober" >/dev/null || true
+
+      - name: Launch Sober and keep session alive
+        run: |
+          set -e
+          export DISPLAY=:99
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export GALLIUM_DRIVER=llvmpipe
+          export MESA_GL_VERSION_OVERRIDE=4.5
+          export MESA_GLES_VERSION_OVERRIDE=3.2
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          if [ ! -S "$XDG_RUNTIME_DIR/bus" ]; then
+            dbus-daemon --session --address="unix:path=$XDG_RUNTIME_DIR/bus" --fork
+          fi
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          # Start a portal (needed by Flatpak for file pickers; harmless if unused).
+          nohup /usr/libexec/xdg-desktop-portal > /tmp/portal.log 2>&1 &
+          # Launch Sober. First run shows the Roblox install dialog; leave
+          # "Automatic" selected and click Install in the streamed window.
+          nohup flatpak run org.vinegarhq.Sober > /tmp/sober.log 2>&1 &
+          echo "Sober launched. Tail of log:"
+          sleep 5
+          tail -20 /tmp/sober.log || true
+          # Keep the session alive until the run is cancelled.
+          while true; do
+            sleep 30
+            if ! pgrep -f "org.vinegarhq.Sober" >/dev/null 2>&1; then
+              echo "Sober process exited; last log:"
+              tail -40 /tmp/sober.log
+              break
+            fi
+          done
