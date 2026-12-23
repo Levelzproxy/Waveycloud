@@ -1,0 +1,94 @@
+name: roblox-macos-chrome-webplay
+
+# Play Roblox in a browser tab using the official Web Play beta.
+# NEW approach (never tried before in this repo): run Google Chrome on a
+# GitHub macOS runner (real Mac, real GPU) so Roblox's device probe passes
+# and no captcha fallback appears. Stream the Mac screen to the browser
+# through macOS Screen Sharing VNC + noVNC + Cloudflare tunnel.
+# This is NOT the earlier macOS native-client VNC attempt (which ran the
+# heavy native app). Here only Chrome + Web Play run, which is lighter.
+#
+# Note: macOS runner minutes cost 10x on the free tier (limited monthly).
+#
+# How to use:
+#   1. Keep the repo public for free runner minutes.
+#   2. Actions -> roblox-macos-chrome-webplay -> Run workflow.
+#   3. Open the URL printed in the log (also sent to ntfy topic waveycloud-macos-chrome).
+#   4. Sign in to Roblox in the streamed Chrome window.
+#   5. Open a game page and click "Play in browser" if it appears.
+#   6. Cancel the run to end the session.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-chrome-webplay:
+    runs-on: macos-latest
+    timeout-minutes: 350
+    steps:
+      - name: Check / install Google Chrome
+        run: |
+          set -e
+          if [ -d "/Applications/Google Chrome.app" ]; then
+            echo "Chrome already installed."
+          else
+            echo "Chrome not found; installing via brew cask..."
+            brew install --cask google-chrome
+          fi
+          ls "/Applications/Google Chrome.app"
+
+      - name: Enable macOS VNC (Screen Sharing)
+        run: |
+          set -e
+          PASS="roblox123"
+          # Enable Screen Sharing + VNC with a password.
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -activate -configure -access -on -restart -agent -privs -all 2>/dev/null || true
+          sudo defaults write /Library/Preferences/com.apple.RemoteManagement VNCEnabled -bool true
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -configure -clientopts -setvncpw -vncpw "$PASS" 2>/dev/null || true
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -restart -agent 2>/dev/null || true
+          echo "VNC password set to: $PASS"
+
+      - name: Install websockify, noVNC, cloudflared
+        run: |
+          set -e
+          python3 -m pip install --quiet --user websockify
+          if [ ! -d /tmp/noVNC ]; then
+            git clone --depth 1 https://github.com/novnc/noVNC.git /tmp/noVNC
+          fi
+          if ! command -v cloudflared >/dev/null 2>&1; then
+            brew install cloudflared
+          fi
+          command -v cloudflared
+          echo "noVNC ready."
+
+      - name: Start VNC bridge, tunnel, and Chrome
+        run: |
+          set -e
+          PASS="roblox123"
+          # Start websockify (serves noVNC + WebSocket proxy to VNC :5900).
+          nohup python3 -m websockify --web /tmp/noVNC 6080 localhost:5900 > /tmp/websockify.log 2>&1 &
+          sleep 3
+          cat /tmp/websockify.log
+          # Start cloudflared HTTP tunnel exposing noVNC.
+          nohup cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+          # Wait for the public URL.
+          for i in $(seq 1 60); do
+            URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1)
+            if [ -n "$URL" ]; then break; fi
+            sleep 2
+          done
+          echo "=================================================="
+          echo "OPEN THIS URL IN YOUR BROWSER:"
+          echo "$URL/vnc.html?autoconnect=1&resize=scale&password=$PASS"
+          echo "=================================================="
+          curl -s -d "$URL/vnc.html?autoconnect=1&resize=scale&password=$PASS" "https://ntfy.sh/waveycloud-macos-chrome" >/dev/null || true
+          # Launch Chrome on roblox.com in the GUI session.
+          open -a "Google Chrome" "https://www.roblox.com" || true
+          # Keep the session alive until the run is cancelled.
+          while true; do sleep 30; done
