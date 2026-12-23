@@ -1,0 +1,77 @@
+name: Roblox via Selkies on self-hosted runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      password:
+        description: 'Password for the Selkies web UI (min 6 chars)'
+        required: true
+        type: string
+
+jobs:
+  stream:
+    runs-on: self-hosted
+    timeout-minutes: 7200
+    steps:
+      - name: Check Docker
+        run: |
+          if ! command -v docker &>/dev/null; then
+            echo "Docker is not installed. Install Docker on your PC first."
+            echo "See: https://docs.docker.com/get-docker/"
+            exit 1
+          fi
+          echo "Docker found: $(docker --version)"
+
+      - name: Pull Selkies image
+        run: |
+          docker pull lscr.io/linuxserver/selkies:latest 2>&1 | tail -5
+
+      - name: Start Selkies container
+        env:
+          SELKIES_PASSWORD: ${{ inputs.password }}
+        run: |
+          # Stop any previous container
+          docker rm -f roblox-selkies 2>/dev/null || true
+          # Start Selkies with Chrome
+          docker run -d --name roblox-selkies \
+            -p 8080:3000 \
+            -e PUID=1000 -e PGID=1000 \
+            -e TZ=UTC \
+            -e SELKIES_USER=roblox \
+            -e SELKIES_PASSWORD="${SELKIES_PASSWORD}" \
+            --shm-size=2g \
+            --device /dev/dri:/dev/dri 2>/dev/null || \
+          docker run -d --name roblox-selkies \
+            -p 8080:3000 \
+            -e PUID=1000 -e PGID=1000 \
+            -e TZ=UTC \
+            -e SELKIES_USER=roblox \
+            -e SELKIES_PASSWORD="${SELKIES_PASSWORD}" \
+            --shm-size=2g \
+            lscr.io/linuxserver/selkies:latest
+          echo "Container started"
+          sleep 10
+
+      - name: Install Chrome in container
+        run: |
+          docker exec roblox-selkies bash -c \
+            "apt-get update -qq && apt-get install -y -qq google-chrome-stable 2>/dev/null || \
+             (wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && \
+              apt-get install -y ./google-chrome-stable_current_amd64.deb)" 2>&1 | tail -10 || true
+          echo "Chrome install attempted"
+
+      - name: Start Cloudflare Tunnel
+        run: |
+          # Download cloudflared
+          if [ ! -f /tmp/cloudflared ]; then
+            wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /tmp/cloudflared
+            chmod +x /tmp/cloudflared
+          fi
+          echo "Starting tunnel to port 8080..."
+          /tmp/cloudflared tunnel --url http://localhost:8080 2>&1 &
+          sleep 8
+          echo ""
+          echo "=== LOOK FOR THE URL ABOVE (https://....trycloudflare.com) ==="
+          echo "Open that URL in your browser, enter your password, then open Chrome and go to roblox.com"
+          # Keep running
+          wait
