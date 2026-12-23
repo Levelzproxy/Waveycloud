@@ -1,0 +1,109 @@
+name: roblox-macos-vnc
+
+# Play the official Roblox macOS client in a browser tab.
+# Runs the native macOS Roblox app on a GitHub macOS runner (Apple Silicon, GPU)
+# and streams its screen to the browser through VNC + noVNC + a Cloudflare tunnel.
+# This is a new approach: not an Android emulator, not Chrome Web Play, not Wine.
+#
+# How to use:
+#   1. Make sure the repo is PUBLIC (free runner minutes).
+#   2. Actions -> roblox-macos-vnc -> Run workflow.
+#   3. Open the URL printed in the log (also published to ntfy topic waveycloud-macos-vnc).
+#   4. Sign in to Roblox inside the streamed macOS desktop, then launch a game.
+#   5. Cancel the run to end the session.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-vnc:
+    runs-on: macos-latest
+    timeout-minutes: 350
+    steps:
+      - name: Install Roblox macOS client
+        run: |
+          set -e
+          HASH=$(curl -s https://clientsettingscdn.roblox.com/v2/client-version/MacPlayer | python3 -c "import sys,json; print(json.load(sys.stdin)['clientVersionUpload'])")
+          echo "Roblox version: $HASH"
+          URL="https://setup.rbxcdn.com/mac/arm64/${HASH}-RobloxPlayer.zip"
+          echo "Downloading $URL"
+          curl -L -o /tmp/RobloxPlayer.zip "$URL"
+          rm -rf /tmp/RobloxPlayer.app
+          unzip -q /tmp/RobloxPlayer.zip -d /tmp
+          ls -la /tmp
+          # The zip contains RobloxPlayer.app (or Roblox.app). Normalize name.
+          if [ -d /tmp/RobloxPlayer.app ]; then
+            cp -R /tmp/RobloxPlayer.app /Applications/RobloxPlayer.app
+          elif [ -d /tmp/Roblox.app ]; then
+            cp -R /tmp/Roblox.app /Applications/RobloxPlayer.app
+          else
+            APP=$(find /tmp -maxdepth 2 -name "*.app" | head -1)
+            cp -R "$APP" /Applications/RobloxPlayer.app
+          fi
+          echo "Installed: $(ls /Applications/RobloxPlayer.app)"
+
+      - name: Enable macOS VNC (Screen Sharing)
+        env:
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+        run: |
+          set -e
+          PASS="${VNC_PASSWORD:-roblox123}"
+          # Create a dedicated user for the VNC session.
+          sudo sysadminctl -addUser vncuser -password "$PASS" -admin 2>/dev/null || true
+          # Enable Screen Sharing + VNC with a password.
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -activate -configure -access -on -restart -agent -privs -all \
+            -users vncuser 2>/dev/null || true
+          sudo defaults write /Library/Preferences/com.apple.RemoteManagement VNCEnabled -bool true
+          # Set VNC password via the legacy key (base64 of password, padded to 8 bytes).
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -configure -clientopts -setvncpw -vncpw "$PASS" 2>/dev/null || true
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -restart -agent 2>/dev/null || true
+          echo "VNC password set."
+
+      - name: Install websockify + noVNC
+        run: |
+          set -e
+          python3 -m pip install --quiet --user websockify
+          if [ ! -d /tmp/noVNC ]; then
+            git clone --depth 1 https://github.com/novnc/noVNC.git /tmp/noVNC
+          fi
+          echo "noVNC ready."
+
+      - name: Install cloudflared
+        run: |
+          set -e
+          brew install cloudflared
+          command -v cloudflared
+
+      - name: Start VNC bridge, tunnel, and Roblox
+        run: |
+          set -e
+          PASS="${{ secrets.VNC_PASSWORD }}"
+          [ -z "$PASS" ] && PASS="roblox123"
+          # Start websockify (serves noVNC + WebSocket proxy to VNC :5900).
+          nohup python3 -m websockify --web /tmp/noVNC 6080 localhost:5900 > /tmp/websockify.log 2>&1 &
+          sleep 3
+          cat /tmp/websockify.log
+          # Start cloudflared HTTP tunnel exposing noVNC.
+          nohup cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+          # Wait for the public URL.
+          for i in $(seq 1 60); do
+            URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1)
+            if [ -n "$URL" ]; then break; fi
+            sleep 2
+          done
+          echo "=================================================="
+          echo "OPEN THIS URL IN YOUR BROWSER:"
+          echo "$URL/vnc.html?autoconnect=1&resize=scale&password=$PASS"
+          echo "=================================================="
+          # Publish to ntfy for easy retrieval.
+          curl -s -d "$URL/vnc.html?autoconnect=1&resize=scale&password=$PASS" "https://ntfy.sh/waveycloud-macos-vnc" >/dev/null || true
+          # Launch Roblox client in the GUI session.
+          open /Applications/RobloxPlayer.app || true
+          # Keep the session alive until the run is cancelled.
+          while true; do sleep 30; done
