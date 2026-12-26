@@ -376,6 +376,27 @@ jobs:
           UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36'
           ABIS=$(adb -s localhost:5555 shell getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r')
           echo "abis: $ABIS"
+          # --- Roblox goes stale in about two weeks -------------------------
+          # An old Roblox build shows "Roblox Upgrade - your version is out of
+          # date" and tries to open Google Play, which redroid does not have, so
+          # the phone is stuck on that popup. That is what the Aptoide link in
+          # apps.json did: it still served 2.748.1527 while Roblox already
+          # wanted 2.750.2046. bloxdownload.com republishes the current Play
+          # build with no bot check and its home page names the current version,
+          # so read that and put the direct file first. Next run picks up the
+          # new version by itself, with nothing to edit here.
+          BLOX_LATEST=$(curl -fsSL --max-time 30 -A "$UA" https://bloxdownload.com/ 2>/dev/null \
+            | grep -oE '/versions/[0-9]+\.[0-9]+\.[0-9]+/download/' | head -n1 | cut -d/ -f3 || true)
+          case "$BLOX_LATEST" in
+            ''|*[!0-9.]*) BLOX_LATEST="" ;;
+          esac
+          BLOX_URL=""
+          if [ -n "$BLOX_LATEST" ]; then
+            BLOX_URL="https://dl.bloxdownload.com/roblox/$BLOX_LATEST/Roblox-$BLOX_LATEST-arm64-v8a.xapk"
+            echo "ROBLOX LATEST: $BLOX_LATEST (bloxdownload.com direct file goes first)"
+          else
+            echo "ROBLOX LATEST: could not read bloxdownload.com - using the links in apps.json only"
+          fi
           # scripts/apps.json is the one list: the page's selector is built from
           # it and this step installs it. Add a game in one file, both follow.
           node -e '
@@ -407,6 +428,12 @@ jobs:
             fi
             DEST="/tmp/apps/$ID.apk"
             GOT=""
+            # Roblox: try the current build above first. The arm64-v8a file is
+            # right for this arm64 runner and holds the base APK plus the
+            # arm64 split. APKPure and Aptoide stay behind it as backups.
+            if [ "$ID" = "roblox" ] && [ -n "$BLOX_URL" ]; then
+              URLS="$BLOX_URL|$URLS"
+            fi
             OLDIFS=$IFS
             IFS='|'
             for u in $URLS; do
@@ -509,6 +536,18 @@ jobs:
             adb -s localhost:5555 shell settings put secure spell_checker_enabled 0 >/dev/null 2>&1 || true
           else
             echo "TYPING: could not install the no-autocorrect keyboard - chat text may still be autocorrected"
+          fi
+
+          # Print the Roblox build that actually landed, so an old one can not
+          # fail silently again: the old fallback only shows the upgrade popup.
+          RB_VER=$(adb -s localhost:5555 shell dumpsys package com.roblox.client 2>/dev/null | tr -d '\r' \
+            | grep -m1 -o 'versionName=[^ ]*' | cut -d= -f2 || true)
+          if [ -z "$RB_VER" ]; then
+            echo "ROBLOX VERSION: not installed (download or install failed - see above)"
+          elif [ -n "$BLOX_LATEST" ] && [ "$RB_VER" != "$BLOX_LATEST" ]; then
+            echo "ROBLOX VERSION: $RB_VER - OLDER than the current $BLOX_LATEST; Roblox will show the upgrade popup"
+          else
+            echo "ROBLOX VERSION: $RB_VER (current, latest $BLOX_LATEST)"
           fi
 
           echo "--- apps the phone reports ---"
