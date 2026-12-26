@@ -174,6 +174,40 @@ async function reconcileRun(row, now) {
   if (!row.lastRunPollAt) row.lastRunPollAt = 0;
 
   const api = process.env.GITHUB_API_BASE || 'https://api.github.com';
+  const ghHeaders = {
+    authorization: `Bearer ${token}`,
+    accept: 'application/vnd.github+json',
+    'user-agent': 'wavey-cloud',
+    'x-github-api-version': '2026-03-10',
+  };
+
+  // GitHub's dispatch call answers 204 with an empty body, so the run id has
+  // to be read back from the run list. Without this the id stayed null, the
+  // 60s "no run appeared" check fired below, and every click started TWO
+  // phones. Read it first; only re-dispatch when no run shows up at all.
+  if (!row.runId && now - row.lastRunPollAt >= 10) {
+    row.lastRunPollAt = now;
+    try {
+      const workflow = encodeURIComponent(process.env.WORKFLOW || 'cloud-phone.yml');
+      const res = await fetch(`${api}/repos/${repo}/actions/workflows/${workflow}/runs?event=workflow_dispatch&per_page=20`, { headers: ghHeaders });
+      if (res.ok) {
+        const list = (await res.json()).workflow_runs || [];
+        const taken = new Set([...sessions.values()].map((s) => s.runId).filter(Boolean));
+        const ref = process.env.GITHUB_REF || 'main';
+        const since = (row.dispatchedAt || row.createdAt) - 30;
+        const mine = list
+          .filter((run) => !taken.has(String(run.id)) && (run.head_branch || ref) === ref
+            && Math.floor(Date.parse(run.created_at) / 1000) >= since)
+          .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))[0];
+        if (mine) {
+          row.runId = String(mine.id);
+          row.runUrl = mine.html_url || row.runUrl;
+          row.updatedAt = now;
+          saveSessions();
+        }
+      }
+    } catch {}
+  }
 
   if (row.runId && now - row.lastRunPollAt >= 10) {
     row.lastRunPollAt = now;
@@ -218,8 +252,8 @@ async function reconcileRun(row, now) {
     }
   }
 
-  // Re-dispatch once if no run appeared (only while still queued).
-  if (row.status === 'queued' && (now - (row.dispatchedAt || row.createdAt)) >= 60 && (row.dispatchAttempts || 0) < 2) {
+  // Re-dispatch once only if no run id could be found (still queued).
+  if (row.status === 'queued' && !row.runId && (now - (row.dispatchedAt || row.createdAt)) >= 60 && (row.dispatchAttempts || 0) < 2) {
     await dispatchWorkflow(row, row.origin);
   }
 }
