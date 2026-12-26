@@ -35,9 +35,9 @@ on:
         required: false
         default: ""
       android:
-        description: "Android version: 15 (default, newest with a working display), 14, 13, 12, 11. 11 boots lighter and leaves more CPU for the game, if you want to try it"
+        description: "Android version: 14 (default, newer looks more like a real phone), 15, 13, 12, 11. 11 boots lighter and leaves more CPU for the game"
         required: false
-        default: "11"
+        default: "14"
       resolution:
         description: "Screen: 640x360 (default, best fps you can still read), 480x270 (chase 60fps), 854x480 (sharp, slower), 1280x720 (slideshow)"
         required: false
@@ -134,23 +134,29 @@ jobs:
 
           # --- Google Play (GApps) ------------------------------------------
           # redroid has no Google Play, so Roblox cannot do its Google device
-          # check and there is no Play Store to open. MindTheGapps for Android
-          # 11 arm64 is put into the system image: build a small local image on
-          # top of redroid 11 and run that instead. Other Android versions stay
-          # plain because MindTheGapps is only wired for Android 11 here.
-          if [ "$ANDROID" = "11" ] && [ "$IMG" = "redroid/redroid:11.0.0-latest" ]; then
-            GAPPS_ZIP_URL="https://github.com/MindTheGapps/11.0.0-arm64/releases/download/MindTheGapps-11.0.0-arm64-20230922_081122/MindTheGapps-11.0.0-arm64-20230922_081122.zip"
+          # check and there is no Play Store to open. MindTheGapps for the same
+          # Android version (arm64) is put into the system image: build a small
+          # local image on top of redroid and run that instead. Android 12 has
+          # no matching MindTheGapps arm64 build here, so 12 stays plain.
+          GAPPS_ZIP_URL=""
+          case "$ANDROID" in
+            11) GAPPS_ZIP_URL="https://github.com/MindTheGapps/11.0.0-arm64/releases/download/MindTheGapps-11.0.0-arm64-20230922_081122/MindTheGapps-11.0.0-arm64-20230922_081122.zip" ;;
+            13) GAPPS_ZIP_URL="https://github.com/MindTheGapps/13.0.0-arm64/releases/download/MindTheGapps-13.0.0-arm64-20231025_200931/MindTheGapps-13.0.0-arm64-20231025_200931.zip" ;;
+            14) GAPPS_ZIP_URL="https://github.com/MindTheGapps/14.0.0-arm64/releases/download/MindTheGapps-14.0.0-arm64-20250203_200051/MindTheGapps-14.0.0-arm64-20250203_200051.zip" ;;
+            15) GAPPS_ZIP_URL="https://github.com/MindTheGapps/15.0.0-arm64/releases/download/MindTheGapps-15.0.0-arm64-20260915_032013/MindTheGapps-15.0.0-arm64-20260915_032013.zip" ;;
+          esac
+          if [ -n "$GAPPS_ZIP_URL" ] && [ "$IMG" = "redroid/redroid:${ANDROID}.0.0-latest" ]; then
             rm -rf /tmp/gapps-build && mkdir -p /tmp/gapps-build/root
-            if curl -fsSL --retry 2 --max-time 240 -o /tmp/gapps-build/gapps.zip "$GAPPS_ZIP_URL" \
+            if curl -fsSL --retry 2 --max-time 300 -o /tmp/gapps-build/gapps.zip "$GAPPS_ZIP_URL" \
                && [ -s /tmp/gapps-build/gapps.zip ]; then
               if unzip -q -o /tmp/gapps-build/gapps.zip 'system/*' -d /tmp/gapps-build/root \
                  && [ -f /tmp/gapps-build/root/system/product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk ] \
                  && [ -f /tmp/gapps-build/root/system/product/priv-app/Phonesky/Phonesky.apk ] \
                  && [ -f /tmp/gapps-build/root/system/system_ext/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk ]; then
-                printf 'FROM redroid/redroid:11.0.0-latest\nCOPY root/system/ /system/\n' > /tmp/gapps-build/Dockerfile
-                if docker build -q -t wavey-redroid-gapps:11 /tmp/gapps-build >/dev/null 2>&1; then
-                  IMG="wavey-redroid-gapps:11"
-                  echo "GAPPS: built $IMG with MindTheGapps 11 arm64 (Play Store + Play services)"
+                printf 'FROM redroid/redroid:%s.0.0-latest\nCOPY root/system/ /system/\n' "$ANDROID" > /tmp/gapps-build/Dockerfile
+                if docker build -q -t "wavey-redroid-gapps:$ANDROID" /tmp/gapps-build >/dev/null 2>&1; then
+                  IMG="wavey-redroid-gapps:$ANDROID"
+                  echo "GAPPS: built $IMG with MindTheGapps $ANDROID arm64 (Play Store + Play services)"
                 else
                   echo "GAPPS: docker build failed - keeping plain redroid with no Play"
                 fi
@@ -161,7 +167,7 @@ jobs:
               echo "GAPPS: download failed - keeping plain redroid with no Play"
             fi
           else
-            echo "GAPPS: skipped (MindTheGapps is only wired for Android 11)"
+            echo "GAPPS: skipped (no MindTheGapps arm64 build wired for Android $ANDROID)"
           fi
 
           # Pixels are the cheapest performance lever there is on a software
