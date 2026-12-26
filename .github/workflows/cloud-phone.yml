@@ -146,19 +146,23 @@ jobs:
             15) GAPPS_ZIP_URL="https://github.com/MindTheGapps/15.0.0-arm64/releases/download/MindTheGapps-15.0.0-arm64-20260915_032013/MindTheGapps-15.0.0-arm64-20260915_032013.zip" ;;
           esac
           if [ -n "$GAPPS_ZIP_URL" ] && [ "$IMG" = "redroid/redroid:${ANDROID}.0.0-latest" ]; then
-            rm -rf /tmp/gapps-build && mkdir -p /tmp/gapps-build/root
-            if curl -fsSL --retry 2 --max-time 300 -o /tmp/gapps-build/gapps.zip "$GAPPS_ZIP_URL" \
-               && [ -s /tmp/gapps-build/gapps.zip ]; then
+            rm -rf /tmp/gapps-build /tmp/gapps.zip && mkdir -p /tmp/gapps-build/root
+            echo "GAPPS: downloading MindTheGapps $ANDROID arm64 at $(date -u +%H:%M:%S)"
+            if curl -fL --retry 1 --connect-timeout 20 --max-time 420 -o /tmp/gapps.zip "$GAPPS_ZIP_URL" \
+               && [ -s /tmp/gapps.zip ]; then
+              echo "GAPPS: downloaded $(stat -c%s /tmp/gapps.zip) bytes at $(date -u +%H:%M:%S)"
               # The Play services file is PrebuiltGmsCore.apk on Android 11-13
               # and GmsCore.apk on 14+, so accept either name.
-              if unzip -q -o /tmp/gapps-build/gapps.zip 'system/*' -d /tmp/gapps-build/root \
+              if unzip -q -o /tmp/gapps.zip 'system/*' -d /tmp/gapps-build/root \
                  && [ -n "$(find /tmp/gapps-build/root/system -name 'PrebuiltGmsCore.apk' -o -name 'GmsCore.apk' | head -n1)" ] \
                  && [ -n "$(find /tmp/gapps-build/root/system -name 'Phonesky.apk' | head -n1)" ] \
                  && [ -n "$(find /tmp/gapps-build/root/system -name 'GoogleServicesFramework.apk' | head -n1)" ]; then
+                rm -f /tmp/gapps.zip
+                echo "GAPPS: unpacked at $(date -u +%H:%M:%S), building image"
                 printf 'FROM redroid/redroid:%s.0.0-latest\nCOPY root/system/ /system/\n' "$ANDROID" > /tmp/gapps-build/Dockerfile
                 if docker build -q -t "wavey-redroid-gapps:$ANDROID" /tmp/gapps-build >/dev/null 2>&1; then
                   IMG="wavey-redroid-gapps:$ANDROID"
-                  echo "GAPPS: built $IMG with MindTheGapps $ANDROID arm64 (Play Store + Play services)"
+                  echo "GAPPS: built $IMG with MindTheGapps $ANDROID arm64 (Play Store + Play services) at $(date -u +%H:%M:%S)"
                 else
                   echo "GAPPS: docker build failed - keeping plain redroid with no Play"
                 fi
@@ -168,6 +172,7 @@ jobs:
             else
               echo "GAPPS: download failed - keeping plain redroid with no Play"
             fi
+            rm -f /tmp/gapps.zip
           else
             echo "GAPPS: skipped (no MindTheGapps arm64 build wired for Android $ANDROID)"
           fi
@@ -325,8 +330,8 @@ jobs:
           sleep 5
           docker logs redroid | tail -n 30 || true
           for i in $(seq 1 60); do
-            adb connect localhost:5555 >/dev/null 2>&1 || true
-            if adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
+            timeout 10 adb connect localhost:5555 >/dev/null 2>&1 || true
+            if timeout 10 adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
               echo "booted after $((i*5))s"
               break
             fi
