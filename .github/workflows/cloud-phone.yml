@@ -132,6 +132,38 @@ jobs:
             echo "ARMSUPPORT: could not get the redroid image - arm64 games will not run"
           fi
 
+          # --- Google Play (GApps) ------------------------------------------
+          # redroid has no Google Play, so Roblox cannot do its Google device
+          # check and there is no Play Store to open. MindTheGapps for Android
+          # 11 arm64 is put into the system image: build a small local image on
+          # top of redroid 11 and run that instead. Other Android versions stay
+          # plain because MindTheGapps is only wired for Android 11 here.
+          if [ "$ANDROID" = "11" ] && [ "$IMG" = "redroid/redroid:11.0.0-latest" ]; then
+            GAPPS_ZIP_URL="https://github.com/MindTheGapps/11.0.0-arm64/releases/download/MindTheGapps-11.0.0-arm64-20230922_081122/MindTheGapps-11.0.0-arm64-20230922_081122.zip"
+            rm -rf /tmp/gapps-build && mkdir -p /tmp/gapps-build/root
+            if curl -fsSL --retry 2 --max-time 240 -o /tmp/gapps-build/gapps.zip "$GAPPS_ZIP_URL" \
+               && [ -s /tmp/gapps-build/gapps.zip ]; then
+              if unzip -q -o /tmp/gapps-build/gapps.zip 'system/*' -d /tmp/gapps-build/root \
+                 && [ -f /tmp/gapps-build/root/system/product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk ] \
+                 && [ -f /tmp/gapps-build/root/system/product/priv-app/Phonesky/Phonesky.apk ] \
+                 && [ -f /tmp/gapps-build/root/system/system_ext/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk ]; then
+                printf 'FROM redroid/redroid:11.0.0-latest\nCOPY root/system/ /system/\n' > /tmp/gapps-build/Dockerfile
+                if docker build -q -t wavey-redroid-gapps:11 /tmp/gapps-build >/dev/null 2>&1; then
+                  IMG="wavey-redroid-gapps:11"
+                  echo "GAPPS: built $IMG with MindTheGapps 11 arm64 (Play Store + Play services)"
+                else
+                  echo "GAPPS: docker build failed - keeping plain redroid with no Play"
+                fi
+              else
+                echo "GAPPS: zip did not look like MindTheGapps - keeping plain redroid with no Play"
+              fi
+            else
+              echo "GAPPS: download failed - keeping plain redroid with no Play"
+            fi
+          else
+            echo "GAPPS: skipped (MindTheGapps is only wired for Android 11)"
+          fi
+
           # Pixels are the cheapest performance lever there is on a software
           # renderer: cost is close to linear in shaded area.
           RES="${{ github.event.inputs.resolution }}"
@@ -368,6 +400,15 @@ jobs:
           echo "android: $(adb -s localhost:5555 shell getprop ro.build.version.release | tr -d '\r') (sdk $(adb -s localhost:5555 shell getprop ro.build.version.sdk | tr -d '\r'))"
           echo "display: $(adb -s localhost:5555 shell wm size | tr -d '\r')"
           adb -s localhost:5555 shell dumpsys input 2>/dev/null | grep -m1 -i SurfaceOrientation || true
+
+          # --- Google Play check ---
+          GMS_PATH=$(adb -s localhost:5555 shell pm path com.google.android.gms 2>/dev/null | tr -d '\r' | head -n1)
+          STORE_PATH=$(adb -s localhost:5555 shell pm path com.android.vending 2>/dev/null | tr -d '\r' | head -n1)
+          if [ -n "$GMS_PATH" ] && [ -n "$STORE_PATH" ]; then
+            echo "GAPPS: Play services and Play Store are installed on the phone"
+          else
+            echo "GAPPS: not installed (gms=${GMS_PATH:-missing} store=${STORE_PATH:-missing})"
+          fi
 
       - name: Install apps
         run: |
