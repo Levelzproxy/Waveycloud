@@ -148,29 +148,29 @@ jobs:
           if [ -n "$GAPPS_ZIP_URL" ] && [ "$IMG" = "redroid/redroid:${ANDROID}.0.0-latest" ]; then
             rm -rf /tmp/gapps-build /tmp/gapps.zip && mkdir -p /tmp/gapps-build/root
             echo "GAPPS: downloading MindTheGapps $ANDROID arm64 at $(date -u +%H:%M:%S)"
-            if curl -fL --retry 1 --connect-timeout 20 --max-time 420 -o /tmp/gapps.zip "$GAPPS_ZIP_URL" \
+            if timeout 280 curl -fL --connect-timeout 20 --max-time 250 -o /tmp/gapps.zip "$GAPPS_ZIP_URL" \
                && [ -s /tmp/gapps.zip ]; then
               echo "GAPPS: downloaded $(stat -c%s /tmp/gapps.zip) bytes at $(date -u +%H:%M:%S)"
               # The Play services file is PrebuiltGmsCore.apk on Android 11-13
               # and GmsCore.apk on 14+, so accept either name.
-              if unzip -q -o /tmp/gapps.zip 'system/*' -d /tmp/gapps-build/root \
+              if timeout 180 unzip -q -o /tmp/gapps.zip 'system/*' -d /tmp/gapps-build/root \
                  && [ -n "$(find /tmp/gapps-build/root/system -name 'PrebuiltGmsCore.apk' -o -name 'GmsCore.apk' | head -n1)" ] \
                  && [ -n "$(find /tmp/gapps-build/root/system -name 'Phonesky.apk' | head -n1)" ] \
                  && [ -n "$(find /tmp/gapps-build/root/system -name 'GoogleServicesFramework.apk' | head -n1)" ]; then
                 rm -f /tmp/gapps.zip
                 echo "GAPPS: unpacked at $(date -u +%H:%M:%S), building image"
                 printf 'FROM redroid/redroid:%s.0.0-latest\nCOPY root/system/ /system/\n' "$ANDROID" > /tmp/gapps-build/Dockerfile
-                if docker build -q -t "wavey-redroid-gapps:$ANDROID" /tmp/gapps-build >/dev/null 2>&1; then
+                if timeout 300 docker build -q -t "wavey-redroid-gapps:$ANDROID" /tmp/gapps-build >/dev/null 2>&1; then
                   IMG="wavey-redroid-gapps:$ANDROID"
                   echo "GAPPS: built $IMG with MindTheGapps $ANDROID arm64 (Play Store + Play services) at $(date -u +%H:%M:%S)"
                 else
-                  echo "GAPPS: docker build failed - keeping plain redroid with no Play"
+                  echo "GAPPS: docker build failed or timed out - keeping plain redroid with no Play"
                 fi
               else
-                echo "GAPPS: zip did not look like MindTheGapps - keeping plain redroid with no Play"
+                echo "GAPPS: zip did not look like MindTheGapps or unzip timed out - keeping plain redroid with no Play"
               fi
             else
-              echo "GAPPS: download failed - keeping plain redroid with no Play"
+              echo "GAPPS: download failed or timed out - keeping plain redroid with no Play"
             fi
             rm -f /tmp/gapps.zip
           else
@@ -329,14 +329,20 @@ jobs:
             debug.hwui.renderer=opengl
           sleep 5
           docker logs redroid | tail -n 30 || true
-          for i in $(seq 1 60); do
+          BOOTED=0
+          for i in $(seq 1 36); do
             timeout 10 adb connect localhost:5555 >/dev/null 2>&1 || true
-            if timeout 10 adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
+            if timeout 8 adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
               echo "booted after $((i*5))s"
+              BOOTED=1
               break
             fi
             sleep 5
           done
+          if [ "$BOOTED" = 0 ]; then
+            echo "BOOT: phone did not finish booting after 180s - see the docker log below"
+            docker logs redroid 2>&1 | tail -n 25 || true
+          fi
           adb devices
 
           # Animations are pure lag on a software renderer: turn them off.
